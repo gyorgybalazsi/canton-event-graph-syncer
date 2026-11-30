@@ -18,7 +18,7 @@ use ledger_api::v2::{
 };
 use prost::Message;
 use tonic::metadata::MetadataValue;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::{Code, Request};
 
 /// How long to wait for a connection or for one call.
@@ -69,7 +69,7 @@ impl PackageClient {
         if let Some(channel) = &self.channel {
             return Ok(channel.clone());
         }
-        let channel = Endpoint::new(self.url.clone())?
+        let channel = crate::tls::ledger_endpoint(self.url.clone())?
             .connect_timeout(CALL_TIMEOUT)
             .timeout(CALL_TIMEOUT)
             .connect()

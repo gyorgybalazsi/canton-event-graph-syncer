@@ -150,6 +150,7 @@ pub async fn keycloak_jwt(config: &KeycloakConfig) -> Result<String> {
         "Requesting JWT token from Keycloak"
     );
 
+    crate::tls::install_crypto_provider();
     let client = reqwest::Client::new();
 
     // Build parameters based on authentication method
@@ -229,6 +230,7 @@ pub async fn keycloak_jwt_with_expiry(config: &KeycloakConfig) -> Result<(String
         "Requesting JWT token from Keycloak"
     );
 
+    crate::tls::install_crypto_provider();
     let client = reqwest::Client::new();
 
     // Build parameters based on authentication method

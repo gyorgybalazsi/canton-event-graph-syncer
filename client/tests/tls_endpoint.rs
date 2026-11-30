@@ -1,27 +1,28 @@
-//! An `https://` ledger URL must connect over TLS, and an `http://` one in plaintext.
+//! `client::tls::ledger_endpoint` must connect an `https://` URL over TLS, and an
+//! `http://` one in plaintext.
 //!
-//! Each test points a tonic endpoint at a local TCP listener and reads the first
-//! bytes the client sends. A TLS ClientHello opens with the handshake record type
-//! 0x16; plaintext HTTP/2 opens with the connection preface `PRI * HTTP/2.0`.
-//! Without tonic's TLS features, the https connect fails before any byte is sent.
+//! Each test points an endpoint at a local TCP listener and reads the first bytes the
+//! client sends. A TLS ClientHello opens with the handshake record type 0x16; plaintext
+//! HTTP/2 opens with the connection preface `PRI * HTTP/2.0`.
 
 use std::time::Duration;
+
+use client::tls::ledger_endpoint;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use tonic::transport::Endpoint;
 
 async fn first_bytes_sent(scheme: &str) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let url = format!("{scheme}://localhost:{port}");
+    // Built here, not in the task below, so an error (no OS trust store, say) fails the test
+    // with its own message.
+    let endpoint = ledger_endpoint(format!("{scheme}://localhost:{port}"))
+        .expect("building the endpoint")
+        .connect_timeout(Duration::from_secs(5));
     let connect = tokio::spawn(async move {
-        // The handshake can never finish against this listener; only the
-        // first bytes matter, so the result is dropped.
-        let _ = Endpoint::new(url)
-            .unwrap()
-            .connect_timeout(Duration::from_secs(5))
-            .connect()
-            .await;
+        // The handshake can never finish against this listener; only the first bytes
+        // matter, so the result is dropped.
+        let _ = endpoint.connect().await;
     });
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await

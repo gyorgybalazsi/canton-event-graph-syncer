@@ -21,6 +21,7 @@ use crate::model::{
 
 /// Opens a client connection and signs in as a database user.
 pub async fn connect(c: &DbConfig) -> surrealdb::Result<Surreal<Any>> {
+    client::tls::install_crypto_provider();
     let db = any::connect(c.url.as_str()).await?;
     db.signin(Database {
         namespace: c.namespace.clone(),
