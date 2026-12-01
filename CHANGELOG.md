@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- CI installs the Rust toolchain from `rust-toolchain.toml` instead of a
+  separately pinned action, and Dependabot now opens a PR when a new Rust
+  stable ships.
+
 ## [0.2.0] - 2026-11-27
 
 This release adds analytics: a separate daemon that runs WebAssembly plugins

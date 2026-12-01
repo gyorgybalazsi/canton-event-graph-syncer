@@ -29,11 +29,9 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # Pinned to match rust-toolchain.toml — keep the two in sync when bumping.
+      # Installs the version and components rust-toolchain.toml names.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
-        with:
-          components: clippy, rustfmt
+        run: rustup toolchain install
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -61,11 +59,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Installs the version and components rust-toolchain.toml names.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-wasip2
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip2
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2

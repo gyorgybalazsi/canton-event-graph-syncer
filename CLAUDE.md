@@ -35,8 +35,9 @@ the point is to understand the Ledger API and `.dalf` encoding from scratch.
 - **The Ledger API bindings are generated** by `ledger-api/build.rs` into `OUT_DIR` on every compile —
   never hand-edit it. Suppress lints on it via `#[allow(...)]` on the including
   modules in `ledger-api/src/lib.rs`, not in the generated files.
-- **Toolchain is pinned** in `rust-toolchain.toml` (Rust 1.96.0 + clippy + rustfmt).
-  Don't override with `+stable`/`+nightly`; version drift breaks the CI gate.
+- **Toolchain is pinned** in `rust-toolchain.toml` (Rust version + clippy + rustfmt).
+  CI installs from that file, and Dependabot opens a PR to bump it when a new
+  stable ships. Don't override with `+stable`/`+nightly`; version drift breaks the CI gate.
 
 ## CI gate (required to merge)
 
