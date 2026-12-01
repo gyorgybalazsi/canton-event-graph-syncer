@@ -3,5 +3,5 @@
 # CI installs the toolchain named here, so this file is the only pin. Dependabot
 # opens a PR to bump it when a new stable ships; CI on that PR shows new lints.
 [toolchain]
-channel = "1.96.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
