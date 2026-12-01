@@ -1,6 +1,7 @@
 # Pin the toolchain so local builds and CI use the same Rust version and can't
 # drift (a newer stable can add clippy lints that fail CI but pass locally).
-# Bump deliberately, and keep the CI workflow's dtolnay/rust-toolchain ref in sync.
+# CI installs the toolchain named here, so this file is the only pin. Dependabot
+# opens a PR to bump it when a new stable ships; CI on that PR shows new lints.
 [toolchain]
 channel = "1.96.0"
 components = ["clippy", "rustfmt"]
