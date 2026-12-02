@@ -9,13 +9,15 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use client::active_contracts::ActiveContract;
 use client::packages::PackageInfo;
 use ledger_api::v2::{
-    CreatedEvent, Event, ExercisedEvent, GetUpdatesResponse, Identifier, OffsetCheckpoint,
-    ParticipantAuthorizationAdded, ParticipantAuthorizationChanged,
-    ParticipantAuthorizationRevoked, ParticipantPermission, Record, RecordField, TopologyEvent,
-    TopologyTransaction, Transaction, Value as DamlValue, event, get_updates_response::Update,
-    topology_event, value::Sum,
+    AssignedEvent, CreatedEvent, Event, ExercisedEvent, GetUpdatesResponse, Identifier,
+    OffsetCheckpoint, ParticipantAuthorizationAdded, ParticipantAuthorizationChanged,
+    ParticipantAuthorizationRevoked, ParticipantPermission, Reassignment, ReassignmentEvent,
+    Record, RecordField, TopologyEvent, TopologyTransaction, Transaction, UnassignedEvent,
+    Value as DamlValue, event, get_updates_response::Update, reassignment_event, topology_event,
+    value::Sum,
 };
 use surrealdb::engine::any;
 use surrealdb::opt::auth::Root;
@@ -248,6 +250,16 @@ fn acs_contract() -> CreatedEvent {
     }
 }
 
+/// A contract from the ACS, assigned to `SYNC_A` and never reassigned.
+fn active(created_event: CreatedEvent) -> ActiveContract {
+    ActiveContract {
+        created_event,
+        synchronizer_id: SYNC_A.into(),
+        reassignment_counter: 0,
+        reassigning_to: None,
+    }
+}
+
 /// Alice exercises `Transfer` on cid-old (consuming), which creates cid-new
 /// whose arguments hold a nested `address` record.
 fn transfer_tx(offset: i64) -> Transaction {
@@ -313,13 +325,24 @@ fn update(tx: Transaction) -> GetUpdatesResponse {
 
 const ALICE: &str = "alice::1220";
 const P1: &str = "PAR::participant1::1220";
+/// The Global Synchronizer and a dedicated one.
+const SYNC_A: &str = "global::1220";
+const SYNC_B: &str = "private::1220";
 
 fn topology(offset: i64, event: topology_event::Event) -> GetUpdatesResponse {
+    topology_on(offset, "sync::1220", event)
+}
+
+fn topology_on(
+    offset: i64,
+    synchronizer: &str,
+    event: topology_event::Event,
+) -> GetUpdatesResponse {
     GetUpdatesResponse {
         update: Some(Update::TopologyTransaction(TopologyTransaction {
             update_id: format!("topo-{offset}"),
             offset,
-            synchronizer_id: "sync::1220".into(),
+            synchronizer_id: synchronizer.into(),
             record_time: ts(1_700_000_000 + offset),
             events: vec![TopologyEvent { event: Some(event) }],
             ..Default::default()
@@ -359,6 +382,133 @@ fn hosting_revoked(offset: i64) -> GetUpdatesResponse {
     )
 }
 
+fn reassignment(offset: i64, event: reassignment_event::Event) -> GetUpdatesResponse {
+    GetUpdatesResponse {
+        update: Some(Update::Reassignment(Reassignment {
+            update_id: format!("reassign-{offset}"),
+            offset,
+            events: vec![ReassignmentEvent { event: Some(event) }],
+            ..Default::default()
+        })),
+    }
+}
+
+/// `contract_id` leaves `from` for `to`; `counter` counts its unassigns.
+fn unassign(
+    offset: i64,
+    contract_id: &str,
+    from: &str,
+    to: &str,
+    counter: u64,
+) -> GetUpdatesResponse {
+    reassignment(
+        offset,
+        reassignment_event::Event::Unassigned(UnassignedEvent {
+            reassignment_id: format!("r-{counter}"),
+            contract_id: contract_id.into(),
+            template_id: template("Asset"),
+            source: from.into(),
+            target: to.into(),
+            reassignment_counter: counter,
+            offset,
+            ..Default::default()
+        }),
+    )
+}
+
+/// `contract_id` arrives on `to`, carrying its create event.
+fn assign(
+    offset: i64,
+    contract_id: &str,
+    from: &str,
+    to: &str,
+    counter: u64,
+) -> GetUpdatesResponse {
+    reassignment(
+        offset,
+        reassignment_event::Event::Assigned(AssignedEvent {
+            source: from.into(),
+            target: to.into(),
+            reassignment_id: format!("r-{counter}"),
+            reassignment_counter: counter,
+            created_event: Some(CreatedEvent {
+                offset,
+                node_id: 0,
+                contract_id: contract_id.into(),
+                template_id: template("Asset"),
+                signatories: vec![ALICE.into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+}
+
+/// `[synchronizer_id, in_flight, reassigning_to, reassignment_counter]` of a contract.
+async fn location(store: &Store, contract_id: &str) -> Value {
+    query_value(
+        store,
+        &format!(
+            "SELECT VALUE [synchronizer_id, in_flight, reassigning_to, reassignment_counter] \
+             FROM ONLY type::record('created', '{contract_id}');"
+        ),
+    )
+    .await
+}
+
+fn loc(synchronizer: &str, in_flight: bool, to: Option<&str>, counter: i64) -> Value {
+    Value::Array(
+        vec![
+            Value::String(synchronizer.into()),
+            Value::Bool(in_flight),
+            to.map_or(Value::None, |t| Value::String(t.into())),
+            Value::Number(Number::Int(counter)),
+        ]
+        .into_iter()
+        .collect(),
+    )
+}
+
+/// Writes several updates as one batch.
+async fn write(store: &Store, updates: &[GetUpdatesResponse]) {
+    let mut batch = WriteBatch::default();
+    for u in updates {
+        batch.extend(model::update_to_batch(u));
+    }
+    store.write_batch(&batch).await.unwrap();
+}
+
+fn added_on(offset: i64, synchronizer: &str) -> GetUpdatesResponse {
+    topology_on(
+        offset,
+        synchronizer,
+        topology_event::Event::ParticipantAuthorizationAdded(ParticipantAuthorizationAdded {
+            party_id: ALICE.into(),
+            participant_id: P1.into(),
+            participant_permission: ParticipantPermission::Submission as i32,
+        }),
+    )
+}
+
+fn revoked_on(offset: i64, synchronizer: &str) -> GetUpdatesResponse {
+    topology_on(
+        offset,
+        synchronizer,
+        topology_event::Event::ParticipantAuthorizationRevoked(ParticipantAuthorizationRevoked {
+            party_id: ALICE.into(),
+            participant_id: P1.into(),
+        }),
+    )
+}
+
+fn values(items: Vec<Value>) -> Value {
+    Value::Array(items.into_iter().collect())
+}
+
+fn int(n: i64) -> Value {
+    Value::Number(Number::Int(n))
+}
+
 async fn count(store: &Store, table: &str) -> i64 {
     let mut r = store
         .client()
@@ -390,7 +540,12 @@ fn first_string(v: &Value) -> Option<String> {
 
 async fn write_fixture(store: &Store) {
     store
-        .write_acs_batch(&model::acs_created_to_batch(&acs_contract()), 5, None, true)
+        .write_acs_batch(
+            &model::acs_created_to_batch(&active(acs_contract())),
+            5,
+            None,
+            true,
+        )
         .await
         .unwrap();
     store
@@ -542,7 +697,7 @@ async fn package_rows_resolve_through_the_template_link() {
         entity_name: "Asset".into(),
     });
     created.package_name = "my-assets".into();
-    let mut batch = model::acs_created_to_batch(&created);
+    let mut batch = model::acs_created_to_batch(&active(created));
     assert!(batch.package_refs.contains("pkg-abc"));
     batch.packages.push(model::package_row(&PackageInfo {
         package_id: "pkg-abc".into(),
@@ -657,7 +812,7 @@ async fn topology_events_are_logged_and_hosting_tracks_the_latest_state() {
     let edge = query_value(
         &store,
         "SELECT VALUE [active, permission, since_offset, revoked_offset, last_offset] \
-         FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220'];",
+         FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220', 'sync::1220'];",
     )
     .await;
     let expected: Value = Value::Array(
@@ -687,7 +842,7 @@ async fn topology_events_are_logged_and_hosting_tracks_the_latest_state() {
     assert_eq!(count(&store, "topology_event").await, 3);
     let active = query_value(
         &store,
-        "SELECT VALUE active FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220'];",
+        "SELECT VALUE active FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220', 'sync::1220'];",
     )
     .await;
     assert_eq!(active, Value::Bool(false));
@@ -700,7 +855,7 @@ async fn topology_events_are_logged_and_hosting_tracks_the_latest_state() {
     let edge = query_value(
         &store,
         "SELECT VALUE [active, since_offset, revoked_offset] \
-         FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220'];",
+         FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220', 'sync::1220'];",
     )
     .await;
     let expected: Value = Value::Array(
@@ -718,6 +873,241 @@ async fn topology_events_are_logged_and_hosting_tracks_the_latest_state() {
     for table in ["topology_event", "participant", "hosted_on"] {
         assert_eq!(count(&store, table).await, 0, "{table}");
     }
+}
+
+#[tokio::test]
+async fn hosting_is_tracked_per_synchronizer() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    write(
+        &store,
+        &[
+            added_on(20, SYNC_A),
+            added_on(21, SYNC_B),
+            revoked_on(22, SYNC_B),
+        ],
+    )
+    .await;
+
+    // One edge per synchronizer; the revocation on B leaves A hosted.
+    assert_eq!(count(&store, "hosted_on").await, 2);
+    let active = query_value(
+        &store,
+        "SELECT VALUE [synchronizer_id, active] FROM hosted_on ORDER BY synchronizer_id;",
+    )
+    .await;
+    let expected = values(vec![
+        values(vec![Value::String(SYNC_A.into()), Value::Bool(true)]),
+        values(vec![Value::String(SYNC_B.into()), Value::Bool(false)]),
+    ]);
+    assert_eq!(active, expected);
+    let hosted = query_value(
+        &store,
+        "SELECT VALUE ->hosted_on[WHERE active]->participant.name FROM ONLY type::record('party', 'alice::1220');",
+    )
+    .await;
+    assert_eq!(first_string(&hosted).as_deref(), Some("participant1"));
+}
+
+#[tokio::test]
+async fn old_hosting_edges_are_rebuilt_per_synchronizer() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    write(
+        &store,
+        &[
+            added_on(20, SYNC_A),
+            added_on(21, SYNC_B),
+            revoked_on(22, SYNC_B),
+        ],
+    )
+    .await;
+    // What an older syncer left: one edge per party and participant, holding
+    // the last change from any synchronizer.
+    let mut r = store
+        .client()
+        .query(
+            "DELETE hosted_on; \
+             INSERT RELATION INTO hosted_on { id: hosted_on:['alice::1220', 'PAR::participant1::1220'], \
+               in: party:⟨alice::1220⟩, out: participant:⟨PAR::participant1::1220⟩, active: false, last_offset: 22 } RETURN NONE;",
+        )
+        .await
+        .unwrap();
+    assert!(r.take_errors().is_empty());
+    assert_eq!(count(&store, "hosted_on").await, 1);
+
+    store.ensure_schema().await.unwrap();
+    assert_eq!(count(&store, "hosted_on").await, 2);
+    let a = query_value(
+        &store,
+        &format!(
+            "SELECT VALUE active FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220', '{SYNC_A}'];"
+        ),
+    )
+    .await;
+    assert_eq!(a, Value::Bool(true));
+    let b = query_value(
+        &store,
+        &format!(
+            "SELECT VALUE [active, since_offset, revoked_offset] \
+             FROM ONLY hosted_on:['alice::1220', 'PAR::participant1::1220', '{SYNC_B}'];"
+        ),
+    )
+    .await;
+    assert_eq!(b, values(vec![Value::Bool(false), int(21), int(22)]));
+
+    // Nothing left to rebuild: another start changes nothing.
+    store.ensure_schema().await.unwrap();
+    assert_eq!(count(&store, "hosted_on").await, 2);
+}
+
+#[tokio::test]
+async fn reassigned_contract_moves_and_stays_active() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    let mut tx = transfer_tx(10); // consumes cid-old, creates cid-new-10 on A
+    tx.synchronizer_id = SYNC_A.into();
+    store
+        .write_acs_batch(
+            &model::acs_created_to_batch(&active(acs_contract())),
+            5,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    write(&store, &[update(tx.clone())]).await;
+    let cid = "cid-new-10";
+    assert_eq!(location(&store, cid).await, loc(SYNC_A, false, None, 0));
+
+    // Unassigned from A: in flight, not consumed.
+    write(&store, &[unassign(11, cid, SYNC_A, SYNC_B, 1)]).await;
+    assert_eq!(
+        location(&store, cid).await,
+        loc(SYNC_A, true, Some(SYNC_B), 1)
+    );
+    assert_eq!(count(&store, "consumes").await, 1); // only cid-old's
+    assert_eq!(store.last_processed_offset().await.unwrap(), Some(11));
+
+    // Assigned to B: active there; the row keeps its original creation.
+    write(&store, &[assign(12, cid, SYNC_A, SYNC_B, 1)]).await;
+    assert_eq!(location(&store, cid).await, loc(SYNC_B, false, None, 1));
+    let kept = query_value(
+        &store,
+        &format!("SELECT VALUE [offset, from_assign] FROM ONLY type::record('created', '{cid}');"),
+    )
+    .await;
+    assert_eq!(kept, values(vec![int(10), Value::None]));
+
+    // Replays never roll the location back: not the unassign, not the create.
+    write(&store, &[unassign(11, cid, SYNC_A, SYNC_B, 1)]).await;
+    write(&store, &[update(tx)]).await;
+    assert_eq!(location(&store, cid).await, loc(SYNC_B, false, None, 1));
+
+    // Back and forth twice more, in one batch.
+    write(
+        &store,
+        &[
+            unassign(13, cid, SYNC_B, SYNC_A, 2),
+            assign(14, cid, SYNC_B, SYNC_A, 2),
+            unassign(15, cid, SYNC_A, SYNC_B, 3),
+            assign(16, cid, SYNC_A, SYNC_B, 3),
+        ],
+    )
+    .await;
+    assert_eq!(location(&store, cid).await, loc(SYNC_B, false, None, 3));
+    assert_eq!(count(&store, "created").await, 2);
+    assert_eq!(store.last_processed_offset().await.unwrap(), Some(16));
+}
+
+#[tokio::test]
+async fn assign_seen_before_its_unassign_wins() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    store
+        .write_acs_batch(
+            &model::acs_created_to_batch(&active(acs_contract())),
+            5,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    // A participant on both synchronizers can see the assign first.
+    write(&store, &[assign(11, "cid-old", SYNC_A, SYNC_B, 1)]).await;
+    write(&store, &[unassign(12, "cid-old", SYNC_A, SYNC_B, 1)]).await;
+    assert_eq!(
+        location(&store, "cid-old").await,
+        loc(SYNC_B, false, None, 1)
+    );
+}
+
+#[tokio::test]
+async fn contract_first_seen_through_an_assignment_is_stored() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    // cid-old was created on a synchronizer this participant doesn't follow:
+    // it arrives through an assignment and is then consumed.
+    write(
+        &store,
+        &[
+            assign(7, "cid-old", SYNC_A, SYNC_B, 1),
+            update(transfer_tx(10)),
+        ],
+    )
+    .await;
+    assert_eq!(
+        location(&store, "cid-old").await,
+        loc(SYNC_B, false, None, 1)
+    );
+    let row = query_value(
+        &store,
+        "SELECT VALUE [from_assign, from_acs, offset] FROM ONLY created:`cid-old`;",
+    )
+    .await;
+    assert_eq!(
+        row,
+        values(vec![Value::Bool(true), Value::Bool(false), int(7)])
+    );
+    assert_eq!(count(&store, "target").await, 1);
+    assert_eq!(count(&store, "consumes").await, 1);
+}
+
+#[tokio::test]
+async fn unassign_without_assign_leaves_contract_in_flight() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    // In flight at the snapshot: loaded as active, marked in flight.
+    let mut moving = active(acs_contract());
+    moving.reassignment_counter = 2;
+    moving.reassigning_to = Some(SYNC_B.into());
+    store
+        .write_acs_batch(&model::acs_created_to_batch(&moving), 5, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        location(&store, "cid-old").await,
+        loc(SYNC_A, true, Some(SYNC_B), 2)
+    );
+
+    // An unassign for a contract with no row creates nothing.
+    write(&store, &[unassign(11, "cid-unknown", SYNC_A, SYNC_B, 1)]).await;
+    assert_eq!(count(&store, "created").await, 1);
+
+    // If the assign never comes, the contract stays in flight and is never
+    // consumed, so a reader can tell it left this participant's view.
+    let in_flight = query_value(
+        &store,
+        "SELECT VALUE contract_id FROM created WHERE in_flight AND count(<-consumes) = 0;",
+    )
+    .await;
+    assert_eq!(first_string(&in_flight).as_deref(), Some("cid-old"));
 }
 
 #[tokio::test]

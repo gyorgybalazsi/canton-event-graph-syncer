@@ -16,7 +16,13 @@ use crate::utils::build_filters_by_party_with_identifiers;
 #[derive(Debug, Clone)]
 pub struct ActiveContract {
     pub created_event: CreatedEvent,
+    /// The synchronizer the contract is assigned to. For a contract in
+    /// flight (unassigned, not yet assigned), the one it was unassigned from.
     pub synchronizer_id: String,
+    /// Number of times the contract has been unassigned (0 at creation).
+    pub reassignment_counter: u64,
+    /// For a contract in flight, the synchronizer it is being moved to.
+    pub reassigning_to: Option<String>,
 }
 
 /// Streams all active contracts for the given parties at a specific offset.
@@ -118,6 +124,8 @@ pub async fn stream_active_contracts(
                                     yield Ok((ActiveContract {
                                         created_event,
                                         synchronizer_id: active_contract.synchronizer_id,
+                                        reassignment_counter: active_contract.reassignment_counter,
+                                        reassigning_to: None,
                                     }, cont_tok.clone()));
                                 }
                             }
@@ -129,13 +137,14 @@ pub async fn stream_active_contracts(
                                         "Found contract in incomplete unassigned: {}",
                                         created_event.contract_id
                                     );
-                                    let synchronizer_id = incomplete
-                                        .unassigned_event
-                                        .map(|e| e.source)
-                                        .unwrap_or_default();
+                                    // Unassigned but not yet assigned: still active,
+                                    // just moving between synchronizers.
+                                    let unassigned = incomplete.unassigned_event.unwrap_or_default();
                                     yield Ok((ActiveContract {
                                         created_event,
-                                        synchronizer_id,
+                                        synchronizer_id: unassigned.source,
+                                        reassignment_counter: unassigned.reassignment_counter,
+                                        reassigning_to: Some(unassigned.target),
                                     }, cont_tok.clone()));
                                 }
                             }
@@ -151,6 +160,8 @@ pub async fn stream_active_contracts(
                                         yield Ok((ActiveContract {
                                             created_event,
                                             synchronizer_id: assigned_event.target,
+                                            reassignment_counter: assigned_event.reassignment_counter,
+                                            reassigning_to: None,
                                         }, cont_tok.clone()));
                                     }
                             }

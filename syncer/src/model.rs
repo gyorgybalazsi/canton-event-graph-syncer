@@ -30,18 +30,24 @@
 //! |------------------|----------------------|-------|
 //! | `participant`    | `participant:<participant_id>` | display name |
 //! | `topology_event` | `topology_event:[<offset>, <index>]` | one hosting change, with `party` and `participant` record links |
-//! | `hosted_on`      | party → participant, id `[party_id, participant_id]` | current permission, `active`, offsets |
+//! | `hosted_on`      | party → participant, id `[party_id, participant_id, synchronizer_id]` | current permission on that synchronizer, `active`, offsets |
+//!
+//! Where a contract is lives on its `created` row (see [`Location`]):
+//! `synchronizer_id`, `reassignment_counter`, and `in_flight` /
+//! `reassigning_to` between an unassign and its assign. An unassign never
+//! consumes a contract: it stays active while it moves.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use client::active_contracts::ActiveContract;
 use client::packages::PackageInfo;
 use client::utils::{
     extract_contract_ids_from_value, extract_edges, structure_markers_from_transaction,
 };
 use ledger_api::v2::{
     CreatedEvent, ExercisedEvent, GetUpdatesResponse, Identifier, ParticipantPermission,
-    TopologyTransaction, Transaction, event::Event, get_updates_response::Update,
-    topology_event::Event as TopologyKind,
+    Reassignment, TopologyTransaction, Transaction, event::Event, get_updates_response::Update,
+    reassignment_event::Event as ReassignmentKind, topology_event::Event as TopologyKind,
 };
 use surrealdb::types::{Array, Number, Object, RecordId, ToSql, Value};
 
@@ -79,7 +85,23 @@ pub struct Edge {
     pub to: RecordId,
 }
 
-/// A change to the `hosted_on` edge between a party and a participant.
+/// Where a contract is, merged into its `created` row.
+///
+/// Changes are ordered by `location_seq` (twice the reassignment counter,
+/// plus one once assigned), not by offset: a participant connected to both
+/// synchronizers may see an assign before the matching unassign. A change
+/// older than what the row holds is skipped, and a change for a contract
+/// with no `created` row is dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Location {
+    /// The `created` record.
+    pub id: RecordId,
+    /// Fields merged into the row; always holds `location_seq`.
+    pub data: Object,
+}
+
+/// A change to the `hosted_on` edge between a party and a participant on one
+/// synchronizer.
 /// Changes are applied in offset order, and one older than what the edge
 /// already holds is skipped, so replaying updates never rolls the state back.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +122,11 @@ pub struct WriteBatch {
     pub transactions: Vec<Row>,
     pub parties: Vec<Row>,
     pub created: Vec<Row>,
+    /// `created` rows written only when the contract has none yet: a
+    /// contract first seen through an assignment.
+    pub created_if_new: Vec<Row>,
+    /// Contract locations, applied after the `created` rows.
+    pub locations: Vec<Location>,
     pub exercised: Vec<Row>,
     pub action: Vec<Edge>,
     pub consequence: Vec<Edge>,
@@ -128,6 +155,8 @@ impl WriteBatch {
         self.transactions.len()
             + self.parties.len()
             + self.created.len()
+            + self.created_if_new.len()
+            + self.locations.len()
             + self.exercised.len()
             + self.action.len()
             + self.consequence.len()
@@ -152,6 +181,8 @@ impl WriteBatch {
         self.transactions.extend(other.transactions);
         self.parties.extend(other.parties);
         self.created.extend(other.created);
+        self.created_if_new.extend(other.created_if_new);
+        self.locations.extend(other.locations);
         self.exercised.extend(other.exercised);
         self.action.extend(other.action);
         self.consequence.extend(other.consequence);
@@ -206,6 +237,20 @@ impl WriteBatch {
                     e.to.to_sql()
                 ));
             }
+        }
+        for r in &self.created_if_new {
+            out.push_str(&format!(
+                "-- created (only if missing)\nUPSERT {} MERGE {};\n",
+                r.id.to_sql(),
+                r.data.to_sql()
+            ));
+        }
+        for l in &self.locations {
+            out.push_str(&format!(
+                "-- location (applied only if newer than the stored one)\nUPDATE {} MERGE {};\n",
+                l.id.to_sql(),
+                l.data.to_sql()
+            ));
         }
         for h in &self.hosting {
             out.push_str(&format!(
@@ -424,14 +469,80 @@ fn party_row(party: &str) -> Row {
 }
 
 /// Converts one update from the ledger stream into the rows and edges it
-/// writes. Transactions and topology transactions produce data; other updates
-/// give an empty batch.
+/// writes. Offset checkpoints carry no data and give an empty batch.
 pub fn update_to_batch(response: &GetUpdatesResponse) -> WriteBatch {
     match &response.update {
         Some(Update::Transaction(tx)) => transaction_to_batch(tx),
+        Some(Update::Reassignment(r)) => reassignment_to_batch(r),
         Some(Update::TopologyTransaction(t)) => topology_to_batch(t),
-        _ => WriteBatch::default(),
+        Some(Update::OffsetCheckpoint(_)) | None => WriteBatch::default(),
     }
+}
+
+/// The location of a contract: assigned to `synchronizer_id`, or, with
+/// `reassigning_to`, unassigned from it and on its way there.
+fn location(
+    contract_id: &str,
+    synchronizer_id: &str,
+    reassignment_counter: u64,
+    reassigning_to: Option<&str>,
+    offset: i64,
+) -> Location {
+    let counter = i64::try_from(reassignment_counter).unwrap_or(i64::MAX / 2);
+    let in_flight = reassigning_to.is_some();
+    let mut data = Object::new();
+    data.insert("synchronizer_id", synchronizer_id.to_string());
+    data.insert("reassignment_counter", counter);
+    data.insert("in_flight", in_flight);
+    data.insert(
+        "reassigning_to",
+        reassigning_to.map_or(Value::None, |t| Value::String(t.to_string())),
+    );
+    data.insert("location_offset", offset);
+    data.insert("location_seq", counter * 2 + i64::from(!in_flight));
+    Location {
+        id: created_id(contract_id),
+        data,
+    }
+}
+
+/// Converts a reassignment into contract locations. An unassign marks the
+/// contract as in flight (it is not consumed); an assign records its new
+/// synchronizer and, for a contract not seen before, writes its `created` row.
+pub fn reassignment_to_batch(r: &Reassignment) -> WriteBatch {
+    let mut batch = WriteBatch {
+        max_offset: Some(r.offset),
+        ..Default::default()
+    };
+    for event in &r.events {
+        match &event.event {
+            Some(ReassignmentKind::Unassigned(u)) => batch.locations.push(location(
+                &u.contract_id,
+                &u.source,
+                u.reassignment_counter,
+                Some(&u.target),
+                r.offset,
+            )),
+            Some(ReassignmentKind::Assigned(a)) => {
+                let Some(created) = &a.created_event else {
+                    continue;
+                };
+                let mut row = created_row(created, created.offset, created.node_id, false);
+                row.data.insert("from_assign", true);
+                batch.add_package_refs(&created.template_id);
+                batch.created_if_new.push(row);
+                batch.locations.push(location(
+                    &created.contract_id,
+                    &a.target,
+                    a.reassignment_counter,
+                    None,
+                    r.offset,
+                ));
+            }
+            None => {}
+        }
+    }
+    batch
 }
 
 /// Converts a transaction into its rows and edges.
@@ -453,6 +564,13 @@ pub fn transaction_to_batch(tx: &Transaction) -> WriteBatch {
                 batch.add_package_refs(&created.template_id);
                 node_ids.insert(created.node_id, row.id.clone());
                 batch.created.push(row);
+                batch.locations.push(location(
+                    &created.contract_id,
+                    &tx.synchronizer_id,
+                    0,
+                    None,
+                    offset,
+                ));
             }
             Some(Event::Exercised(exercised)) => {
                 let row = exercised_row(exercised, tx);
@@ -529,11 +647,21 @@ pub fn transaction_to_batch(tx: &Transaction) -> WriteBatch {
     batch
 }
 
-/// Converts a contract from the active contract set into a `created` row.
-/// Its offset is -1 and node id 0, since it has no transaction in the graph.
-pub fn acs_created_to_batch(created: &CreatedEvent) -> WriteBatch {
+/// Converts a contract from the active contract set into a `created` row
+/// and its location. Its offset is -1 and node id 0, since it has no
+/// transaction in the graph. A contract in flight at the snapshot is loaded
+/// as active and marked `in_flight`.
+pub fn acs_created_to_batch(contract: &ActiveContract) -> WriteBatch {
+    let created = &contract.created_event;
     let mut batch = WriteBatch {
         created: vec![created_row(created, -1, 0, true)],
+        locations: vec![location(
+            &created.contract_id,
+            &contract.synchronizer_id,
+            contract.reassignment_counter,
+            contract.reassigning_to.as_deref(),
+            created.offset,
+        )],
         ..Default::default()
     };
     batch.add_package_refs(&created.template_id);
@@ -646,42 +774,66 @@ pub fn topology_to_batch(t: &TopologyTransaction) -> WriteBatch {
             data,
         });
 
-        let mut edge = Object::new();
-        edge.insert("party_id", party.clone());
-        edge.insert("participant_id", participant.clone());
-        edge.insert("last_offset", t.offset);
-        edge.insert("onboarding", kind == "onboarding");
-        if let Some(p) = permission {
-            edge.insert("permission", p);
-        }
-        match kind {
-            "revoked" => {
-                edge.insert("active", false);
-                edge.insert("revoked_offset", t.offset);
-            }
-            "added" | "onboarding" => {
-                edge.insert("active", true);
-                edge.insert("since_offset", t.offset);
-                edge.insert("revoked_offset", Value::None);
-            }
-            _ => {
-                edge.insert("active", true);
-            }
-        }
-        batch.hosting.push(Hosting {
-            id: RecordId::new(
-                HOSTED_ON,
-                Array::from(vec![
-                    Value::String(party.clone()),
-                    Value::String(participant.clone()),
-                ]),
-            ),
-            from: party_id(party),
-            to: participant_id(participant),
-            data: edge,
-        });
+        batch.hosting.push(hosting_change(
+            kind,
+            party,
+            participant,
+            permission,
+            t.offset,
+            &t.synchronizer_id,
+        ));
     }
     batch
+}
+
+/// The `hosted_on` change for one topology event: `kind` is `added`,
+/// `changed`, `onboarding` or `revoked`. Hosting is per synchronizer, so the
+/// edge id holds the synchronizer: a change on one synchronizer leaves the
+/// party's hosting on the others as it is.
+pub fn hosting_change(
+    kind: &str,
+    party: &str,
+    participant: &str,
+    permission: Option<&str>,
+    offset: i64,
+    synchronizer_id: &str,
+) -> Hosting {
+    let mut edge = Object::new();
+    edge.insert("party_id", party.to_string());
+    edge.insert("participant_id", participant.to_string());
+    edge.insert("synchronizer_id", synchronizer_id.to_string());
+    edge.insert("last_offset", offset);
+    edge.insert("onboarding", kind == "onboarding");
+    if let Some(p) = permission {
+        edge.insert("permission", p.to_string());
+    }
+    match kind {
+        "revoked" => {
+            edge.insert("active", false);
+            edge.insert("revoked_offset", offset);
+        }
+        "added" | "onboarding" => {
+            edge.insert("active", true);
+            edge.insert("since_offset", offset);
+            edge.insert("revoked_offset", Value::None);
+        }
+        _ => {
+            edge.insert("active", true);
+        }
+    }
+    Hosting {
+        id: RecordId::new(
+            HOSTED_ON,
+            Array::from(vec![
+                Value::String(party.to_string()),
+                Value::String(participant.to_string()),
+                Value::String(synchronizer_id.to_string()),
+            ]),
+        ),
+        from: party_id(party),
+        to: participant_id(participant),
+        data: edge,
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +1029,117 @@ mod tests {
         assert_eq!(b.hosting[0].data.get("active"), Some(&Value::Bool(true)));
         assert_eq!(b.hosting[1].data.get("active"), Some(&Value::Bool(false)));
         assert!(b.hosting[1].data.get("permission").is_none());
+    }
+
+    #[test]
+    fn hosting_edge_is_keyed_by_synchronizer() {
+        let b = topology_to_batch(&topology_tx());
+        let id = &b.hosting[0].id;
+        assert_eq!(
+            id,
+            &RecordId::new(
+                HOSTED_ON,
+                Array::from(vec![
+                    Value::String("alice::1220".into()),
+                    Value::String("PAR::participant1::1220".into()),
+                    Value::String("sync::1220".into()),
+                ])
+            )
+        );
+        assert_eq!(
+            b.hosting[0].data.get("synchronizer_id"),
+            Some(&Value::String("sync::1220".into()))
+        );
+    }
+
+    #[test]
+    fn transaction_creates_record_their_synchronizer() {
+        let mut tx = sample_tx();
+        tx.synchronizer_id = "global::1220".into();
+        let b = transaction_to_batch(&tx);
+        assert_eq!(b.locations.len(), 1);
+        let l = &b.locations[0];
+        assert_eq!(l.id, created_id("cid-new"));
+        assert_eq!(
+            l.data.get("synchronizer_id"),
+            Some(&Value::String("global::1220".into()))
+        );
+        assert_eq!(l.data.get("in_flight"), Some(&Value::Bool(false)));
+        assert_eq!(
+            l.data.get("location_seq"),
+            Some(&Value::Number(Number::Int(1)))
+        );
+    }
+
+    fn reassignment(event: ReassignmentKind) -> Reassignment {
+        Reassignment {
+            offset: 30,
+            events: vec![ledger_api::v2::ReassignmentEvent { event: Some(event) }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unassign_marks_in_flight_and_never_consumes() {
+        let b = reassignment_to_batch(&reassignment(ReassignmentKind::Unassigned(
+            ledger_api::v2::UnassignedEvent {
+                contract_id: "cid-old".into(),
+                source: "a".into(),
+                target: "b".into(),
+                reassignment_counter: 2,
+                ..Default::default()
+            },
+        )));
+        assert_eq!(b.max_offset, Some(30));
+        assert!(b.consumes.is_empty() && b.created.is_empty() && b.created_if_new.is_empty());
+        let l = &b.locations[0].data;
+        assert_eq!(l.get("in_flight"), Some(&Value::Bool(true)));
+        assert_eq!(l.get("synchronizer_id"), Some(&Value::String("a".into())));
+        assert_eq!(l.get("reassigning_to"), Some(&Value::String("b".into())));
+        assert_eq!(l.get("location_seq"), Some(&Value::Number(Number::Int(4))));
+    }
+
+    #[test]
+    fn assign_writes_the_contract_if_new_and_its_location() {
+        let created = CreatedEvent {
+            offset: 30,
+            contract_id: "cid-x".into(),
+            template_id: Some(template()),
+            ..Default::default()
+        };
+        let b = reassignment_to_batch(&reassignment(ReassignmentKind::Assigned(
+            ledger_api::v2::AssignedEvent {
+                source: "a".into(),
+                target: "b".into(),
+                reassignment_counter: 2,
+                created_event: Some(created),
+                ..Default::default()
+            },
+        )));
+        assert!(b.created.is_empty());
+        assert_eq!(b.created_if_new.len(), 1);
+        assert_eq!(
+            b.created_if_new[0].data.get("from_assign"),
+            Some(&Value::Bool(true))
+        );
+        assert!(b.package_refs.contains("#pkg"));
+        let l = &b.locations[0].data;
+        assert_eq!(l.get("synchronizer_id"), Some(&Value::String("b".into())));
+        assert_eq!(l.get("in_flight"), Some(&Value::Bool(false)));
+        assert_eq!(l.get("reassigning_to"), Some(&Value::None));
+        // The assign of a reassignment sorts after its unassign (seq 4).
+        assert_eq!(l.get("location_seq"), Some(&Value::Number(Number::Int(5))));
+    }
+
+    #[test]
+    fn checkpoints_write_nothing() {
+        let r = GetUpdatesResponse {
+            update: Some(Update::OffsetCheckpoint(ledger_api::v2::OffsetCheckpoint {
+                offset: 9,
+                synchronizer_times: vec![],
+            })),
+        };
+        assert!(update_to_batch(&r).is_empty());
     }
 
     #[test]

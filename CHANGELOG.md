@@ -7,7 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The syncer handles participants connected to several synchronizers. The
+  update stream now includes reassignments, and each `created` row records
+  where the contract is: `synchronizer_id`, `reassignment_counter`, and
+  `in_flight` / `reassigning_to` between an unassign and its assign. The ACS
+  load keeps the same fields, including for contracts mid-move. An unassign
+  never consumes a contract.
+- A contract that first reaches the participant through an assignment gets a
+  `created` row (`from_assign = true`), so later exercises on it get their
+  `target` and `consumes` edges.
+
+### Fixed
+- `hosted_on` is tracked per synchronizer: the edge id is
+  `[party_id, participant_id, synchronizer_id]`, so a hosting change on one
+  synchronizer no longer overwrites the party's hosting on the others.
+  Existing edges are rebuilt from the `topology_event` log on the next start.
+
 ### Changed
+- `client::active_contracts::ActiveContract` has `reassignment_counter` and
+  `reassigning_to`, and `stream_updates` requests transactions and
+  reassignments.
 - CI installs the Rust toolchain from `rust-toolchain.toml` instead of a
   separately pinned action, and Dependabot now opens a PR when a new Rust
   stable ships.
