@@ -262,13 +262,35 @@ impl DamlDecimal {
     }
 }
 
+/// Parses a Daml numeric string (as the Ledger API sends it) into a
+/// `rust_decimal::Decimal` without losing anything.
+///
+/// A Daml `Numeric` holds up to 38 significant digits, `rust_decimal` about 28.
+/// Plain parsing rounds the excess digits away and still succeeds; this
+/// returns an error instead. Trailing fractional zeros don't count, so
+/// `"1.5000000000000000000000000000000000000"` (a `Numeric 37`) parses.
+pub fn parse_decimal_exact(s: &str) -> Result<rust_decimal::Decimal, rust_decimal::Error> {
+    rust_decimal::Decimal::from_str_exact(s).or_else(|e| {
+        let trimmed = match s.contains('.') {
+            true => s.trim_end_matches('0').trim_end_matches('.'),
+            false => return Err(e),
+        };
+        rust_decimal::Decimal::from_str_exact(trimmed)
+    })
+}
+
+/// The number of digits after the decimal point in a numeric string.
+pub(crate) fn fraction_digits(s: &str) -> u32 {
+    s.split_once('.').map_or(0, |(_, f)| f.len() as u32)
+}
+
 impl std::str::FromStr for DamlDecimal {
     type Err = rust_decimal::Error;
 
-    /// Parses a Daml numeric string (as the Ledger API sends it) exactly,
-    /// without going through `f64`.
+    /// Parses a Daml numeric string without going through `f64`. Fails for
+    /// values `rust_decimal` can't hold exactly (see [`parse_decimal_exact`]).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse().map(DamlDecimal::from_decimal)
+        parse_decimal_exact(s).map(DamlDecimal::from_decimal)
     }
 }
 

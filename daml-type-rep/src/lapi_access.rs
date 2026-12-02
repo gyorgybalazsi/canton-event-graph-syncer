@@ -301,8 +301,9 @@ impl LapiAccess for DamlDecimal {
     }
     fn from_lapi_value(value: &Value) -> Option<Self> {
         match &value.sum {
-            // Parsed exactly; a value rust_decimal can't hold (more than 28
-            // significant digits) decodes as None instead of panicking.
+            // Parsed without f64. A value rust_decimal can't hold exactly
+            // (more than about 28 significant digits) decodes as None rather
+            // than being rounded or panicking.
             Some(Sum::Numeric(s)) => s.parse().ok(),
             _ => None,
         }
@@ -318,10 +319,17 @@ impl LapiAccess for DamlNumeric {
     }
     fn from_lapi_value(value: &Value) -> Option<Self> {
         match &value.sum {
-            Some(Sum::Numeric(s)) => s
-                .parse::<rust_decimal::Decimal>()
-                .ok()
-                .map(|v| DamlNumeric::from_numeric(v, NumericScale(10))),
+            // The Ledger API normally sends the type's full scale (e.g. 15 digits after
+            // the point for Numeric 15), so the scale is taken from the string
+            // and the value isn't rounded.
+            Some(Sum::Numeric(s)) => {
+                crate::built_in_types::parse_decimal_exact(s)
+                    .ok()
+                    .map(|v| DamlNumeric {
+                        value: v,
+                        scale: NumericScale(crate::built_in_types::fraction_digits(s)),
+                    })
+            }
             _ => None,
         }
     }
@@ -370,6 +378,32 @@ mod decimal_tests {
         let huge = "1".repeat(38);
         assert!(DamlDecimal::from_lapi_value(&numeric(&huge)).is_none());
         assert!(DamlNumeric::from_lapi_value(&numeric(&huge)).is_none());
+    }
+
+    #[test]
+    fn too_many_significant_digits_decode_as_none_instead_of_rounding() {
+        // 36 significant digits: plain rust_decimal parsing rounds this to
+        // 100000000000000000000000000 and reports success.
+        let s = "99999999999999999999999999.9999999999";
+        assert!(DamlDecimal::from_lapi_value(&numeric(s)).is_none());
+        assert!(DamlNumeric::from_lapi_value(&numeric(s)).is_none());
+        assert!(s.parse::<DamlDecimal>().is_err());
+    }
+
+    #[test]
+    fn trailing_zeros_beyond_rust_decimal_scale_still_decode() {
+        // A Numeric 37 value: 37 fractional digits, but only 2 significant.
+        let s = format!("1.5{}", "0".repeat(36));
+        let d = DamlDecimal::from_lapi_value(&numeric(&s)).unwrap();
+        assert_eq!(d.value, rust_decimal::Decimal::new(15, 1));
+    }
+
+    #[test]
+    fn numeric_keeps_the_scale_it_was_sent_with() {
+        let n = DamlNumeric::from_lapi_value(&numeric("0.123456789012345")).unwrap();
+        assert_eq!(n.scale, NumericScale(15));
+        assert_eq!(n.value.to_string(), "0.123456789012345");
+        assert_eq!(n.to_lapi_value(), numeric("0.123456789012345"));
     }
 
     #[test]
