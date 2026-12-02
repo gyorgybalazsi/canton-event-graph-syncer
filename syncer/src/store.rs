@@ -15,8 +15,8 @@ use tracing::{debug, info, warn};
 
 pub use crate::config::DbConfig;
 use crate::model::{
-    ACTION, CONSEQUENCE, CONSUMES, CREATED, EXERCISED, Edge, Hosting, PACKAGE, PARTICIPANT, PARTY,
-    REQUESTED, Row, TARGET, TOPOLOGY_EVENT, TRANSACTION, WriteBatch,
+    ACTION, CONSEQUENCE, CONSUMES, CREATED, EXERCISED, Edge, Hosting, Location, PACKAGE,
+    PARTICIPANT, PARTY, REQUESTED, Row, TARGET, TOPOLOGY_EVENT, TRANSACTION, WriteBatch,
 };
 
 /// Opens a client connection and signs in as a database user.
@@ -86,7 +86,8 @@ DEFINE INDEX IF NOT EXISTS topology_event_party ON topology_event FIELDS party;
 DEFINE INDEX IF NOT EXISTS topology_event_participant ON topology_event FIELDS participant;
 DEFINE INDEX IF NOT EXISTS topology_event_record_time ON topology_event FIELDS record_time;
 DEFINE TABLE IF NOT EXISTS hosted_on TYPE RELATION IN party OUT participant SCHEMALESS;
-DEFINE INDEX IF NOT EXISTS hosted_on_in_out ON hosted_on FIELDS in, out UNIQUE;
+REMOVE INDEX IF EXISTS hosted_on_in_out ON hosted_on;
+DEFINE INDEX IF NOT EXISTS hosted_on_in_out_sync ON hosted_on FIELDS in, out, synchronizer_id UNIQUE;
 ";
 
 /// The indexes in [`SCHEMA`] built in the background, as (index, table).
@@ -211,7 +212,70 @@ impl Store {
         for (index, table) in BACKGROUND_INDEXES {
             self.wait_for_index(index, table).await?;
         }
+        self.migrate_hosting_per_synchronizer()
+            .await
+            .context("failed to rebuild hosted_on per synchronizer")?;
         debug!("SurrealDB schema ensured");
+        Ok(())
+    }
+
+    /// `hosted_on` edges used to be one per party and participant, whatever
+    /// the synchronizer. If any such edge is left (it has no
+    /// `synchronizer_id`), rebuilds all of them from the `topology_event` log,
+    /// which has always recorded the synchronizer.
+    async fn migrate_hosting_per_synchronizer(&self) -> Result<()> {
+        let mut response = self
+            .db
+            .query("SELECT VALUE id FROM hosted_on WHERE synchronizer_id IS NONE LIMIT 1;")
+            .await?;
+        check_errors(&mut response)?;
+        let old: Value = response.take(0)?;
+        if matches!(&old, Value::Array(a) if a.is_empty()) || matches!(old, Value::None) {
+            return Ok(());
+        }
+        info!("Rebuilding hosted_on edges per synchronizer from the topology_event log");
+        let mut response = self
+            .db
+            .query(
+                "SELECT kind, record::id(party) AS party, record::id(participant) AS participant, \
+                 permission, offset, index, synchronizer_id FROM topology_event ORDER BY offset, index;",
+            )
+            .await?;
+        check_errors(&mut response)?;
+        let events: Value = response.take(0)?;
+        let mut batch = WriteBatch::default();
+        if let Value::Array(events) = events {
+            for e in events.iter() {
+                let Value::Object(o) = e else { continue };
+                let text = |k: &str| match o.get(k) {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                let (Some(kind), Some(party), Some(participant), Some(offset)) = (
+                    text("kind"),
+                    text("party"),
+                    text("participant"),
+                    o.get("offset").and_then(as_i64),
+                ) else {
+                    continue;
+                };
+                let permission = text("permission");
+                let synchronizer = text("synchronizer_id").unwrap_or_default();
+                batch.hosting.push(crate::model::hosting_change(
+                    &kind,
+                    &party,
+                    &participant,
+                    permission.as_deref(),
+                    offset,
+                    &synchronizer,
+                ));
+            }
+        }
+        let rebuilt = batch.hosting.len();
+        let (body, vars) = batch_query(&batch, None);
+        let query = body.replacen("BEGIN;\n", "BEGIN;\nDELETE hosted_on;\n", 1);
+        self.run_once(&query, vars).await?;
+        info!("Rebuilt hosted_on from {rebuilt} topology events");
         Ok(())
     }
 
@@ -482,6 +546,20 @@ fn rows_value(rows: &[Row]) -> Value {
     )
 }
 
+fn locations_value(locations: &[Location]) -> Value {
+    Value::Array(
+        locations
+            .iter()
+            .map(|l| {
+                let mut o = Object::new();
+                o.insert("id", Value::RecordId(l.id.clone()));
+                o.insert("data", Value::Object(l.data.clone()));
+                Value::Object(o)
+            })
+            .collect::<Array>(),
+    )
+}
+
 fn hosting_value(hosting: &[Hosting]) -> Value {
     Value::Array(
         hosting
@@ -541,6 +619,33 @@ pub fn batch_query(
             "FOR $r IN ${var} {{ UPSERT $r.id MERGE $r.data RETURN NONE; }};\n"
         ));
         vars.push((var, rows_value(rows)));
+    }
+
+    // Contracts first seen through an assignment; a row that already exists
+    // keeps its original data.
+    if !batch.created_if_new.is_empty() {
+        query.push_str(
+            "FOR $r IN $created_if_new_rows { IF !record::exists($r.id) { UPSERT $r.id MERGE $r.data RETURN NONE; }; };\n",
+        );
+        vars.push((
+            "created_if_new_rows".into(),
+            rows_value(&batch.created_if_new),
+        ));
+    }
+
+    // Where each contract is, applied in order. A location older than the
+    // row's `location_seq` (a replay, or an unassign seen after its assign)
+    // is skipped; a contract with no `created` row is left alone.
+    if !batch.locations.is_empty() {
+        query.push_str(
+            "FOR $l IN $locations {\n\
+             \x20 IF record::exists($l.id) {\n\
+             \x20   LET $cur = (SELECT VALUE location_seq FROM ONLY $l.id);\n\
+             \x20   IF $cur IS NONE OR $cur <= $l.data.location_seq { UPDATE $l.id MERGE $l.data RETURN NONE; };\n\
+             \x20 };\n\
+             };\n",
+        );
+        vars.push(("locations".into(), locations_value(&batch.locations)));
     }
 
     // Edges. A repeated update hits the same edge id and is ignored.

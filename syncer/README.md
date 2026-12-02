@@ -26,8 +26,12 @@ The Ledger API v2 bindings are built from the Canton 3.7.1 protos. The syncer wa
 - **Fresh start**: deletes the synced data and starts from the current ledger end
 - **Batched writes**: one database transaction per batch of updates, one
   statement per table
+- **Several synchronizers**: reassignments are streamed with the
+  transactions, so each contract records the synchronizer it is on and its
+  moves between synchronizers (see [Synchronizers and reassignments](#synchronizers-and-reassignments))
 - **Topology**: party-to-participant hosting changes (topology transactions)
-  are kept as a log, plus the current hosting state per party and participant.
+  are kept as a log, plus the current hosting state per party, participant
+  and synchronizer.
   Turn off with `include_topology_events = false` in the ledger profile
 
 ## Data model
@@ -37,7 +41,7 @@ The Ledger API v2 bindings are built from the Canton 3.7.1 protos. The syncer wa
 | Table | Record id | Main fields |
 |-------|-----------|-------------|
 | `transaction` | `transaction:<offset>` | `name` (`TX@<offset>`), `offset`, `update_id`, `command_id`, `workflow_id`, `synchronizer_id`, `effective_at`, `record_time`, `trace_context { traceparent, tracestate }` |
-| `created` | `created:<contract_id>` | `name` (`<Entity>@<offset>`), `contract_id`, `template_name`, `template { package_id, package_name, package, module_name, entity_name }`, `signatories [..]`, `witness_parties [..]`, `offset`, `node_id`, `created_at`, `create_arguments { .. }`, `from_acs` |
+| `created` | `created:<contract_id>` | `name` (`<Entity>@<offset>`), `contract_id`, `template_name`, `template { package_id, package_name, package, module_name, entity_name }`, `signatories [..]`, `witness_parties [..]`, `offset`, `node_id`, `created_at`, `create_arguments { .. }`, `from_acs`, `from_assign`; where it is: `synchronizer_id`, `reassignment_counter`, `in_flight`, `reassigning_to`, `location_offset`, `location_seq` |
 | `exercised` | `exercised:[<offset>, <node_id>]` | `name` (`<Choice>@<offset>`), `choice_name`, `template { .. }`, `interface { .. }` (for interface choices), `target_contract_id`, `acting_parties [..]`, `witness_parties [..]`, `consuming`, `result_contract_ids [..]`, `offset`, `node_id`, `last_descendant_node_id`, `transaction_effective_at`, `choice_argument { .. }` |
 | `party` | `party:<party_id>` | `party_id`, `name` (the part before `::`) |
 | `participant` | `participant:<participant_id>` | `participant_id`, `name` (`participant1` for `PAR::participant1::1220...`) |
@@ -49,6 +53,38 @@ Record ids come from the ledger, so replaying an update updates the same
 records instead of adding new ones. Timestamps are SurrealQL datetimes.
 Contracts loaded from the ACS have `offset = -1`, `node_id = 0` and
 `from_acs = true`.
+
+### Synchronizers and reassignments
+
+A participant can be connected to several synchronizers (the Global
+Synchronizer plus dedicated ones), and a contract can move between them. The
+update stream includes reassignments, and the ACS load includes contracts
+that are mid-move, so the `created` row of every contract says where it is:
+
+| Field | Meaning |
+|-------|---------|
+| `synchronizer_id` | The synchronizer the contract is assigned to (while in flight, the one it left) |
+| `reassignment_counter` | How many times it has been unassigned (0 at creation) |
+| `in_flight` | `true` between an unassign and its assign |
+| `reassigning_to` | While in flight, the synchronizer it is moving to |
+| `location_offset` | Offset of the update that set this location |
+
+An unassign never consumes a contract: it stays active while it moves.
+Changes are ordered by reassignment counter rather than offset, because a
+participant on both synchronizers can see an assign before its unassign; a
+replayed or out-of-order change never rolls the location back.
+
+A contract that first reaches this participant through an assignment (it was
+created on a synchronizer the participant doesn't follow) gets its `created`
+row from the assign, with `from_assign = true` and the assign's offset. If a
+contract is unassigned to a synchronizer this participant doesn't follow,
+the assign never arrives and it stays `in_flight`: it has left this
+participant's view, and an archive there would not be seen. To list contracts
+active here, exclude those:
+
+```sql
+SELECT * FROM created WHERE count(<-consumes) = 0 AND !in_flight;
+```
 
 ### What each party sees
 
@@ -107,18 +143,21 @@ GROUP BY version;
 | `target` | exercised → created | The contract the choice was exercised on |
 | `consumes` | exercised → created | Contract archived by a consuming choice |
 | `requested` | party → transaction | Party that submitted the transaction |
-| `hosted_on` | party → participant | Current hosting: `permission`, `active` (false once revoked), `onboarding`, `since_offset`, `revoked_offset`, `last_offset` |
+| `hosted_on` | party → participant | Current hosting on one synchronizer: `synchronizer_id`, `permission`, `active` (false once revoked), `onboarding`, `since_offset`, `revoked_offset`, `last_offset` |
 
 Each edge has a stable id (for example `target:[<offset>, <node_id>]`) and a
-unique index on `in, out`, so it is written at most once. `target` and
+unique index on `in, out` (`in, out, synchronizer_id` for `hosted_on`), so it
+is written at most once. `target` and
 `consumes` are only written when the contract is in the database.
 
 Topology changes are a log, not a graph, so each change is a
 `topology_event` record with record links to its party and participant
 (`<~topology_event` from a party lists its history). Only the current state is
-an edge: `hosted_on:[<party_id>, <participant_id>]` is updated by each change
-in offset order, and a replayed older change is ignored. A revoked hosting
-stays as an edge with `active = false`.
+an edge per synchronizer: `hosted_on:[<party_id>, <participant_id>, <synchronizer_id>]`
+is updated by each change on that synchronizer in offset order, and a replayed
+older change is ignored. A revoked hosting stays as an edge with
+`active = false`. Databases written before hosting was per synchronizer have
+their `hosted_on` edges rebuilt from the `topology_event` log at startup.
 
 ### Contract and choice arguments
 
