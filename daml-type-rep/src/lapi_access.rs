@@ -301,7 +301,9 @@ impl LapiAccess for DamlDecimal {
     }
     fn from_lapi_value(value: &Value) -> Option<Self> {
         match &value.sum {
-            Some(Sum::Numeric(s)) => s.parse().ok().map(DamlDecimal::new),
+            // Parsed exactly; a value rust_decimal can't hold (more than 28
+            // significant digits) decodes as None instead of panicking.
+            Some(Sum::Numeric(s)) => s.parse().ok(),
             _ => None,
         }
     }
@@ -317,9 +319,9 @@ impl LapiAccess for DamlNumeric {
     fn from_lapi_value(value: &Value) -> Option<Self> {
         match &value.sum {
             Some(Sum::Numeric(s)) => s
-                .parse()
+                .parse::<rust_decimal::Decimal>()
                 .ok()
-                .map(|v| DamlNumeric::new(v, NumericScale(10))),
+                .map(|v| DamlNumeric::from_numeric(v, NumericScale(10))),
             _ => None,
         }
     }
@@ -337,5 +339,45 @@ impl LapiAccess for i64 {
             Some(Sum::Int64(i)) => Some(*i),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::*;
+
+    fn numeric(s: &str) -> Value {
+        Value {
+            sum: Some(Sum::Numeric(s.to_string())),
+        }
+    }
+
+    #[test]
+    fn decimal_decodes_exactly() {
+        // 0.1 + 0.2 style values and long fractions survive without f64 loss.
+        for s in ["0.3", "1234567890123456.0123456789", "-0.0000000001"] {
+            let d = DamlDecimal::from_lapi_value(&numeric(s)).unwrap();
+            assert_eq!(d.value.to_string(), s);
+            assert_eq!(d.to_lapi_value(), numeric(s));
+        }
+        // Scales above 10 (Numeric n) are kept, not rounded to 10.
+        let d = DamlDecimal::from_lapi_value(&numeric("0.123456789012345")).unwrap();
+        assert_eq!(d.value.to_string(), "0.123456789012345");
+    }
+
+    #[test]
+    fn huge_decimal_decodes_as_none_instead_of_panicking() {
+        let huge = "1".repeat(38);
+        assert!(DamlDecimal::from_lapi_value(&numeric(&huge)).is_none());
+        assert!(DamlNumeric::from_lapi_value(&numeric(&huge)).is_none());
+    }
+
+    #[test]
+    fn decimal_from_str() {
+        let d: DamlDecimal = "12.50".parse().unwrap();
+        assert_eq!(
+            d,
+            DamlDecimal::from_decimal(rust_decimal::Decimal::new(1250, 2))
+        );
     }
 }

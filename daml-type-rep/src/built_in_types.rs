@@ -240,10 +240,35 @@ pub struct DamlDecimal {
 }
 
 impl DamlDecimal {
+    /// Converts an `f64`, rounded to Daml's `Decimal` scale of 10.
+    ///
+    /// `f64` can't represent most decimal fractions exactly; prefer
+    /// [`DamlDecimal::from_decimal`] or parsing a string (`"12.34".parse()`).
+    ///
+    /// # Panics
+    ///
+    /// If `value` is NaN, infinite, or too large for `rust_decimal::Decimal`.
     pub fn new(value: f64) -> Self {
         DamlDecimal {
-            value: rust_decimal::Decimal::from_f64(value).unwrap().round_dp(10),
+            value: rust_decimal::Decimal::from_f64(value)
+                .expect("DamlDecimal::new: value is NaN, infinite or out of range")
+                .round_dp(10),
         }
+    }
+
+    /// Wraps a decimal exactly, without rounding.
+    pub fn from_decimal(value: rust_decimal::Decimal) -> Self {
+        DamlDecimal { value }
+    }
+}
+
+impl std::str::FromStr for DamlDecimal {
+    type Err = rust_decimal::Error;
+
+    /// Parses a Daml numeric string (as the Ledger API sends it) exactly,
+    /// without going through `f64`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(DamlDecimal::from_decimal)
     }
 }
 

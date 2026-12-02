@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `daml-type-rep`: `DamlDecimal` and `DamlNumeric` decode Ledger API numerics
+  exactly instead of going through `f64`, which lost precision, and a value
+  too large for `rust_decimal` decodes as `None` instead of panicking.
+  `DamlDecimal` (which daml-rust-codegen uses for every `Numeric n`) no longer
+  rounds decoded values to 10 decimal places.
+
+### Added
+- `DamlDecimal::from_decimal` and `FromStr for DamlDecimal`, for building
+  exact values without `f64`.
+
 ### Changed
 - CI installs the Rust toolchain from `rust-toolchain.toml` instead of a
   separately pinned action, and Dependabot now opens a PR when a new Rust
