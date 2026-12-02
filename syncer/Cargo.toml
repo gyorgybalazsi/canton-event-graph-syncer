@@ -24,3 +24,7 @@ toml = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+[dev-dependencies]
+# Turns rustls's ring feature on beside aws-lc-rs, as a workspace build does through
+# object_store, so tests/wss_crypto_provider.rs runs where rustls cannot pick a provider itself.
+rustls = { workspace = true, features = ["ring"] }

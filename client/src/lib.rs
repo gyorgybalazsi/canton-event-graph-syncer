@@ -10,6 +10,7 @@ pub mod run_script;
 pub mod stream_updates;
 pub mod submit_commands;
 pub mod testutils;
+pub mod tls;
 pub mod upload_dar;
 pub mod user_management;
 pub mod utils;

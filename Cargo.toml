@@ -25,7 +25,9 @@ default-members = [
 ]
 
 [workspace.dependencies]
-tonic = { version = "0.14.9", features = ["transport"] }
+# aws-lc-rs + native roots, the provider surrealdb already uses: client::tls::ledger_endpoint
+# connects an https:// ledger URL over rustls with the OS trust store.
+tonic = { version = "0.14.9", features = ["transport", "tls-aws-lc", "tls-native-roots"] }
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"
 prost = { version = "0.14.6", features = ["derive"] }
@@ -55,4 +57,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nix = { version = "0.31.3", features = ["signal"] }
 regex = "1.10.4"
 toml = "0.7"
-reqwest = { version = "0.12", features = ["json"] }
+# reqwest's defaults with rustls and the OS trust store in place of native-tls/OpenSSL. The
+# -no-provider variant keeps ring out: client::tls::install_crypto_provider supplies aws-lc-rs.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "charset", "http2", "system-proxy"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }

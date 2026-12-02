@@ -26,5 +26,6 @@ nix = { workspace = true }
 regex = { workspace = true }
 zip = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 async-stream = "0.3"
 futures = "0.3"
