@@ -106,12 +106,55 @@ GROUP BY version;
 | `consequence` | exercised → created / exercised | Child events of an exercise |
 | `target` | exercised → created | The contract the choice was exercised on |
 | `consumes` | exercised → created | Contract archived by a consuming choice |
-| `requested` | party → transaction | Party that submitted the transaction |
+| `requested` | party → transaction / reassignment | Party that submitted the transaction or reassignment |
+| `unassigns` | reassignment → created | Contract an unassignment moved off a synchronizer |
+| `assigns` | reassignment → created | Contract an assignment moved onto a synchronizer |
 | `hosted_on` | party → participant | Current hosting: `permission`, `active` (false once revoked), `onboarding`, `since_offset`, `revoked_offset`, `last_offset` |
 
 Each edge has a stable id (for example `target:[<offset>, <node_id>]`) and a
-unique index on `in, out`, so it is written at most once. `target` and
-`consumes` are only written when the contract is in the database.
+unique index on `in, out`, so it is written at most once. `target`,
+`consumes`, `unassigns` and `assigns` are only written when the contract is in
+the database.
+
+### Reassignments
+
+When a contract moves between synchronizers, the update stream carries an
+unassignment (on the source) and an assignment (on the target). Each is a
+`reassignment:[<offset>, <index>]` record next to the `transaction` records,
+with `kind` (`unassign` or `assign`), `source`, `target`, `counter` (the
+reassignment counter), `reassignment_id`, `offset`, `contract_id` and
+`submitter`. The submitter `requested` it, and it `unassigns` or `assigns` the
+contract's `created` record. A move is not an archive: there is no `consumes`,
+and later exercises on the new synchronizer target the same `created` record.
+
+Three fields on `created` say where a contract is now:
+
+| Field | Meaning |
+|-------|---------|
+| `synchronizer_id` | The synchronizer it sits on (or left, while in transit) |
+| `reassignment_counter` | 0 from its creation, then the counter of its latest move |
+| `reassigned_to` | The target while it is in transit; set by the unassignment, removed by the assignment |
+
+The two halves happen on different synchronizers, which aren't ordered against
+each other, so either may arrive first. A half is applied only when its counter
+is ahead of the stored one (an assignment also at the same counter, while the
+contract is in transit to it), so the end state doesn't depend on the order or
+on replays. An assignment of a contract the parties never saw before creates
+its `created` record from the event's copy of the contract.
+
+The ACS snapshot places its contracts the same way: an active contract on its
+synchronizer at its counter, an incomplete unassignment in transit to its
+target (the assignment comes later on the stream and completes it), and an
+incomplete assignment on its target.
+
+```sql
+-- Contracts currently in transit
+SELECT contract_id, synchronizer_id, reassigned_to FROM created WHERE reassigned_to IS NOT NONE;
+
+-- A contract's moves, in order
+SELECT kind, source, target, counter, offset FROM reassignment
+WHERE contract_id = 'cid…' ORDER BY offset;
+```
 
 Topology changes are a log, not a graph, so each change is a
 `topology_event` record with record links to its party and participant

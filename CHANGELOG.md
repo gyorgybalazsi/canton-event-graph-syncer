@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Reassignments in the event graph. The syncer now asks for unassignments and
+  assignments on the update stream and writes one `reassignment` record per
+  half, with `requested`, `unassigns` and `assigns` edges, in alt-canton's
+  shape. `created` records gain `synchronizer_id`, `reassignment_counter` and
+  `reassigned_to`; a half applies only if its counter is ahead of the stored
+  one, so the result doesn't depend on arrival order. An assignment of a
+  contract never seen before creates its `created` record, and the ACS
+  snapshot's incomplete reassignments set the same fields at startup.
+  `requested` now allows `transaction | reassignment` (its definition is
+  overwritten on startup; existing edges are kept).
+
 ### Changed
 - CI installs the Rust toolchain from `rust-toolchain.toml` instead of a
   separately pinned action, and Dependabot now opens a PR when a new Rust

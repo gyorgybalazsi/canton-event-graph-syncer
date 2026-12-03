@@ -11,6 +11,8 @@ use tracing::{debug, error, info};
 /// Streams ledger updates for the given parties, starting after `begin_exclusive` offset.
 /// `end_inclusive` is optional; if set, the stream will end at that offset.
 /// `template_filters` is optional; if provided, only events matching those templates are streamed.
+/// The stream carries transactions and reassignments (unassignments and
+/// assignments of contracts between synchronizers).
 /// With `include_topology`, the stream also carries topology transactions
 /// (party-to-participant authorization changes) for the same parties.
 pub async fn stream_updates(
@@ -87,13 +89,15 @@ pub async fn stream_updates(
     };
 
     let transaction_format = TransactionFormat {
-        event_format: Some(event_format),
+        event_format: Some(event_format.clone()),
         transaction_shape: TransactionShape::LedgerEffects as i32,
     };
 
     let update_format = UpdateFormat {
         include_transactions: Some(transaction_format),
-        include_reassignments: None,
+        // Unassignments and assignments of the same parties' contracts, so a
+        // contract's moves between synchronizers show up on the stream.
+        include_reassignments: Some(event_format),
         include_topology_events,
         include_transactions_and_reassignments: None,
     };

@@ -10,6 +10,7 @@
 //! | `party`       | `party:<party_id>`                           |
 //! | `sync_state`  | `sync_state:singleton` / `sync_state:stream` |
 //! | `package`     | `package:<package_id>`                       |
+//! | `reassignment`| `reassignment:[<offset>, <index>]`           |
 //!
 //! Relation tables, each with a stable edge
 //! id so that replaying an update never creates a second edge:
@@ -20,7 +21,29 @@
 //! | `consequence` | exercised → created/exercised    | `[offset, node_id]` of the child |
 //! | `target`      | exercised → created              | `[offset, node_id]` of the exercise |
 //! | `consumes`    | exercised → created              | `[offset, node_id]` of the exercise |
-//! | `requested`   | party → transaction              | `[party_id, offset]`     |
+//! | `requested`   | party → transaction/reassignment | `[party_id, offset]` (`[party_id, offset, index]` for a reassignment) |
+//! | `unassigns`   | reassignment → created           | `[offset, index]` of the reassignment |
+//! | `assigns`     | reassignment → created           | `[offset, index]` of the reassignment |
+//!
+//! Reassignments (contracts moving between synchronizers) follow
+//! alt-canton's shape. Each `UnassignedEvent` or `AssignedEvent` is one
+//! `reassignment` record (`kind` is `unassign` or `assign`; `index` is the
+//! event's position in its update). A move is not an archive, so there is no
+//! `consumes`: the same `created` record stays the target of later exercises.
+//! Three fields on `created` say where the contract is:
+//!
+//! - `synchronizer_id`: the synchronizer it sits on;
+//! - `reassignment_counter`: 0 from its creation, then the counter of the
+//!   last half applied;
+//! - `reassigned_to`: the target while it is in transit, set by an
+//!   unassignment and removed by the assignment.
+//!
+//! Nothing orders two synchronizers against each other, so either half can
+//! arrive first. A [`Placement`] applies only when its counter is ahead of the
+//! stored one (an assignment also applies at the same counter while the
+//! contract is in transit to its synchronizer), so the final state doesn't
+//! depend on the order. An assignment of a contract we never held creates its
+//! `created` record from the event's `created_event`.
 //!
 //! Topology (party-to-participant hosting, from `TopologyTransaction` updates)
 //! is an append-only log, so it is stored as records with record links rather
@@ -40,8 +63,8 @@ use client::utils::{
 };
 use ledger_api::v2::{
     CreatedEvent, ExercisedEvent, GetUpdatesResponse, Identifier, ParticipantPermission,
-    TopologyTransaction, Transaction, event::Event, get_updates_response::Update,
-    topology_event::Event as TopologyKind,
+    Reassignment, TopologyTransaction, Transaction, event::Event, get_updates_response::Update,
+    reassignment_event::Event as ReassignmentKind, topology_event::Event as TopologyKind,
 };
 use surrealdb::types::{Array, Number, Object, RecordId, ToSql, Value};
 
@@ -53,12 +76,15 @@ pub const EXERCISED: &str = "exercised";
 pub const PARTY: &str = "party";
 pub const SYNC_STATE: &str = "sync_state";
 pub const PACKAGE: &str = "package";
+pub const REASSIGNMENT: &str = "reassignment";
 
 pub const ACTION: &str = "action";
 pub const CONSEQUENCE: &str = "consequence";
 pub const TARGET: &str = "target";
 pub const CONSUMES: &str = "consumes";
 pub const REQUESTED: &str = "requested";
+pub const UNASSIGNS: &str = "unassigns";
+pub const ASSIGNS: &str = "assigns";
 
 pub const PARTICIPANT: &str = "participant";
 pub const TOPOLOGY_EVENT: &str = "topology_event";
@@ -91,6 +117,22 @@ pub struct Hosting {
     pub data: Object,
 }
 
+/// Where a contract sits after a creation, an unassignment, an assignment or
+/// an entry of the active contract set. Applied in the order given, but only
+/// when it is ahead of what the `created` record holds (see the module docs),
+/// so replays and out-of-order halves never move a contract back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement {
+    /// The `created` record; a placement of a contract we don't hold is skipped.
+    pub contract: RecordId,
+    /// For an unassignment, the source; otherwise the synchronizer the
+    /// contract is active on.
+    pub synchronizer_id: String,
+    pub reassignment_counter: i64,
+    /// `Some(target)` for an unassignment: the contract is in transit.
+    pub reassigned_to: Option<String>,
+}
+
 /// Everything one or more ledger updates write to the database.
 ///
 /// Rows of the same kind are grouped so a whole batch is written with a fixed
@@ -109,6 +151,13 @@ pub struct WriteBatch {
     pub participants: Vec<Row>,
     pub topology_events: Vec<Row>,
     pub hosting: Vec<Hosting>,
+    pub reassignments: Vec<Row>,
+    /// `created` rows of assigned contracts, written only when the contract
+    /// isn't stored yet (a held contract keeps its own record).
+    pub assigned_created: Vec<Row>,
+    pub placements: Vec<Placement>,
+    pub unassigns: Vec<Edge>,
+    pub assigns: Vec<Edge>,
     /// `package` rows (name and version of a package id), added by
     /// [`crate::packages::PackageResolver`] before the batch is written.
     pub packages: Vec<Row>,
@@ -137,6 +186,11 @@ impl WriteBatch {
             + self.participants.len()
             + self.topology_events.len()
             + self.hosting.len()
+            + self.reassignments.len()
+            + self.assigned_created.len()
+            + self.placements.len()
+            + self.unassigns.len()
+            + self.assigns.len()
             + self.packages.len()
     }
 
@@ -161,6 +215,11 @@ impl WriteBatch {
         self.participants.extend(other.participants);
         self.topology_events.extend(other.topology_events);
         self.hosting.extend(other.hosting);
+        self.reassignments.extend(other.reassignments);
+        self.assigned_created.extend(other.assigned_created);
+        self.placements.extend(other.placements);
+        self.unassigns.extend(other.unassigns);
+        self.assigns.extend(other.assigns);
         self.packages.extend(other.packages);
         self.package_refs.extend(other.package_refs);
         self.max_offset = match (self.max_offset, other.max_offset) {
@@ -179,6 +238,7 @@ impl WriteBatch {
             ("exercised", &self.exercised),
             ("participants", &self.participants),
             ("topology_events", &self.topology_events),
+            ("reassignments", &self.reassignments),
             ("packages", &self.packages),
         ];
         for (name, rows) in rows {
@@ -190,12 +250,34 @@ impl WriteBatch {
                 ));
             }
         }
+        for row in &self.assigned_created {
+            out.push_str(&format!(
+                "-- created (only if not stored yet)\nCREATE {} CONTENT {};\n",
+                row.id.to_sql(),
+                row.data.to_sql()
+            ));
+        }
+        for p in &self.placements {
+            let mut o = Object::new();
+            o.insert("synchronizer_id", p.synchronizer_id.clone());
+            o.insert("reassignment_counter", p.reassignment_counter);
+            if let Some(t) = &p.reassigned_to {
+                o.insert("reassigned_to", t.clone());
+            }
+            out.push_str(&format!(
+                "-- placement (applied only if ahead of the stored counter)\nUPDATE {} MERGE {};\n",
+                p.contract.to_sql(),
+                o.to_sql()
+            ));
+        }
         let edges = [
             (ACTION, &self.action),
             (CONSEQUENCE, &self.consequence),
             (TARGET, &self.target),
             (CONSUMES, &self.consumes),
             (REQUESTED, &self.requested),
+            (UNASSIGNS, &self.unassigns),
+            (ASSIGNS, &self.assigns),
         ];
         for (name, edges) in edges {
             for e in edges {
@@ -234,6 +316,17 @@ pub fn exercised_id(offset: i64, node_id: i32) -> RecordId {
 
 pub fn package_id(package_id: &str) -> RecordId {
     RecordId::new(PACKAGE, package_id)
+}
+
+pub fn reassignment_id(offset: i64, index: usize) -> RecordId {
+    RecordId::new(REASSIGNMENT, offset_index_key(offset, index))
+}
+
+fn offset_index_key(offset: i64, index: usize) -> Array {
+    Array::from(vec![
+        Value::Number(Number::Int(offset)),
+        Value::Number(Number::Int(index as i64)),
+    ])
 }
 
 pub fn party_id(party: &str) -> RecordId {
@@ -424,12 +517,13 @@ fn party_row(party: &str) -> Row {
 }
 
 /// Converts one update from the ledger stream into the rows and edges it
-/// writes. Transactions and topology transactions produce data; other updates
-/// give an empty batch.
+/// writes. Transactions, reassignments and topology transactions produce
+/// data; other updates give an empty batch.
 pub fn update_to_batch(response: &GetUpdatesResponse) -> WriteBatch {
     match &response.update {
         Some(Update::Transaction(tx)) => transaction_to_batch(tx),
         Some(Update::TopologyTransaction(t)) => topology_to_batch(t),
+        Some(Update::Reassignment(r)) => reassignment_to_batch(r),
         _ => WriteBatch::default(),
     }
 }
@@ -452,6 +546,12 @@ pub fn transaction_to_batch(tx: &Transaction) -> WriteBatch {
                 let row = created_row(created, created.offset, created.node_id, false);
                 batch.add_package_refs(&created.template_id);
                 node_ids.insert(created.node_id, row.id.clone());
+                batch.placements.push(Placement {
+                    contract: row.id.clone(),
+                    synchronizer_id: tx.synchronizer_id.clone(),
+                    reassignment_counter: 0,
+                    reassigned_to: None,
+                });
                 batch.created.push(row);
             }
             Some(Event::Exercised(exercised)) => {
@@ -531,12 +631,150 @@ pub fn transaction_to_batch(tx: &Transaction) -> WriteBatch {
 
 /// Converts a contract from the active contract set into a `created` row.
 /// Its offset is -1 and node id 0, since it has no transaction in the graph.
-pub fn acs_created_to_batch(created: &CreatedEvent) -> WriteBatch {
+///
+/// The entry also places the contract: on `synchronizer_id` at
+/// `reassignment_counter`, and in transit to `reassigned_to` for an
+/// incomplete unassignment (its assignment comes later on the update
+/// stream and clears it). An incomplete assignment is placed on its target
+/// like an active contract; its unassignment, if it arrives, is behind the
+/// counter and changes nothing.
+pub fn acs_created_to_batch(
+    created: &CreatedEvent,
+    synchronizer_id: &str,
+    reassignment_counter: u64,
+    reassigned_to: Option<&str>,
+) -> WriteBatch {
+    let row = created_row(created, -1, 0, true);
     let mut batch = WriteBatch {
-        created: vec![created_row(created, -1, 0, true)],
+        placements: vec![Placement {
+            contract: row.id.clone(),
+            synchronizer_id: synchronizer_id.to_string(),
+            reassignment_counter: counter(reassignment_counter),
+            reassigned_to: reassigned_to.map(str::to_string),
+        }],
+        created: vec![row],
         ..Default::default()
     };
     batch.add_package_refs(&created.template_id);
+    batch
+}
+
+/// A reassignment counter as stored (SurrealDB integers are signed).
+fn counter(c: u64) -> i64 {
+    i64::try_from(c).unwrap_or(i64::MAX)
+}
+
+/// Converts a reassignment update into one `reassignment` record per event,
+/// its `requested`, `unassigns` and `assigns` edges, and the placements they
+/// imply. An assignment also carries the contract's `created` row, for a
+/// contract we never held.
+pub fn reassignment_to_batch(r: &Reassignment) -> WriteBatch {
+    let mut batch = WriteBatch {
+        max_offset: Some(r.offset),
+        ..Default::default()
+    };
+    let record_time = r.record_time.as_ref().and_then(timestamp_to_datetime);
+    for (index, event) in r.events.iter().enumerate() {
+        let id = reassignment_id(r.offset, index);
+        let mut data = Object::new();
+        data.insert("offset", r.offset);
+        data.insert("index", index as i64);
+        data.insert("update_id", r.update_id.clone());
+        data.insert("command_id", r.command_id.clone());
+        data.insert("workflow_id", r.workflow_id.clone());
+        data.insert("synchronizer_id", r.synchronizer_id.clone());
+        if let Some(dt) = record_time {
+            data.insert("record_time", Value::Datetime(dt));
+        }
+        let (kind, contract_id, submitter) = match &event.event {
+            Some(ReassignmentKind::Unassigned(u)) => {
+                data.insert("source", u.source.clone());
+                data.insert("target", u.target.clone());
+                data.insert("counter", counter(u.reassignment_counter));
+                data.insert("reassignment_id", u.reassignment_id.clone());
+                data.insert("witness_parties", strings(&u.witness_parties));
+                if let Some(dt) = u
+                    .assignment_exclusivity
+                    .as_ref()
+                    .and_then(timestamp_to_datetime)
+                {
+                    data.insert("assignment_exclusivity", Value::Datetime(dt));
+                }
+                if let Some(t) = &u.template_id {
+                    data.insert(
+                        "template_name",
+                        format!("{}.{}", t.module_name, t.entity_name),
+                    );
+                    data.insert("template", template_value(t, &u.package_name));
+                }
+                batch.add_package_refs(&u.template_id);
+                batch.placements.push(Placement {
+                    contract: created_id(&u.contract_id),
+                    synchronizer_id: u.source.clone(),
+                    reassignment_counter: counter(u.reassignment_counter),
+                    reassigned_to: Some(u.target.clone()),
+                });
+                batch.unassigns.push(edge(
+                    UNASSIGNS,
+                    offset_index_key(r.offset, index),
+                    id.clone(),
+                    created_id(&u.contract_id),
+                ));
+                ("unassign", u.contract_id.clone(), &u.submitter)
+            }
+            Some(ReassignmentKind::Assigned(a)) => {
+                data.insert("source", a.source.clone());
+                data.insert("target", a.target.clone());
+                data.insert("counter", counter(a.reassignment_counter));
+                data.insert("reassignment_id", a.reassignment_id.clone());
+                let Some(created) = &a.created_event else {
+                    continue;
+                };
+                data.insert("witness_parties", strings(&created.witness_parties));
+                if let Some(t) = &created.template_id {
+                    data.insert(
+                        "template_name",
+                        format!("{}.{}", t.module_name, t.entity_name),
+                    );
+                    data.insert("template", template_value(t, &created.package_name));
+                }
+                batch.add_package_refs(&created.template_id);
+                batch
+                    .assigned_created
+                    .push(created_row(created, r.offset, created.node_id, false));
+                batch.placements.push(Placement {
+                    contract: created_id(&created.contract_id),
+                    synchronizer_id: a.target.clone(),
+                    reassignment_counter: counter(a.reassignment_counter),
+                    reassigned_to: None,
+                });
+                batch.assigns.push(edge(
+                    ASSIGNS,
+                    offset_index_key(r.offset, index),
+                    id.clone(),
+                    created_id(&created.contract_id),
+                ));
+                ("assign", created.contract_id.clone(), &a.submitter)
+            }
+            None => continue,
+        };
+        data.insert("kind", kind);
+        data.insert("name", format!("{kind}@{}", r.offset));
+        data.insert("contract_id", contract_id);
+        if !submitter.is_empty() {
+            data.insert("submitter", submitter.clone());
+            batch.parties.push(party_row(submitter));
+            let key = Array::from(vec![
+                Value::String(submitter.clone()),
+                Value::Number(Number::Int(r.offset)),
+                Value::Number(Number::Int(index as i64)),
+            ]);
+            batch
+                .requested
+                .push(edge(REQUESTED, key, party_id(submitter), id.clone()));
+        }
+        batch.reassignments.push(Row { id, data });
+    }
     batch
 }
 
@@ -877,6 +1115,73 @@ mod tests {
         assert_eq!(b.hosting[0].data.get("active"), Some(&Value::Bool(true)));
         assert_eq!(b.hosting[1].data.get("active"), Some(&Value::Bool(false)));
         assert!(b.hosting[1].data.get("permission").is_none());
+    }
+
+    #[test]
+    fn reassignment_produces_nodes_edges_and_placements() {
+        use ledger_api::v2::{AssignedEvent, ReassignmentEvent, UnassignedEvent};
+        let r = Reassignment {
+            offset: 30,
+            synchronizer_id: "a".into(),
+            events: vec![
+                ReassignmentEvent {
+                    event: Some(ReassignmentKind::Unassigned(UnassignedEvent {
+                        contract_id: "c1".into(),
+                        source: "a".into(),
+                        target: "b".into(),
+                        submitter: "alice::1220".into(),
+                        reassignment_counter: 1,
+                        ..Default::default()
+                    })),
+                },
+                ReassignmentEvent {
+                    event: Some(ReassignmentKind::Assigned(AssignedEvent {
+                        source: "b".into(),
+                        target: "a".into(),
+                        submitter: "alice::1220".into(),
+                        reassignment_counter: 3,
+                        created_event: Some(CreatedEvent {
+                            contract_id: "c2".into(),
+                            template_id: Some(template()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                },
+            ],
+            ..Default::default()
+        };
+        let b = reassignment_to_batch(&r);
+        assert_eq!(b.max_offset, Some(30));
+        assert_eq!(b.reassignments.len(), 2);
+        assert_eq!(b.reassignments[0].id, reassignment_id(30, 0));
+        assert_eq!(
+            b.reassignments[1].data.get("kind"),
+            Some(&Value::String("assign".into()))
+        );
+        assert_eq!(b.unassigns[0].to, created_id("c1"));
+        assert_eq!(b.assigns[0].to, created_id("c2"));
+        assert_eq!(b.assigned_created[0].id, created_id("c2"));
+        assert_eq!(b.requested.len(), 2);
+        assert_eq!(b.requested[1].to, reassignment_id(30, 1));
+        assert!(b.consumes.is_empty());
+        assert_eq!(
+            b.placements,
+            vec![
+                Placement {
+                    contract: created_id("c1"),
+                    synchronizer_id: "a".into(),
+                    reassignment_counter: 1,
+                    reassigned_to: Some("b".into()),
+                },
+                Placement {
+                    contract: created_id("c2"),
+                    synchronizer_id: "a".into(),
+                    reassignment_counter: 3,
+                    reassigned_to: None,
+                },
+            ]
+        );
     }
 
     #[test]

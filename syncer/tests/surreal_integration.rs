@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use client::packages::PackageInfo;
 use ledger_api::v2::{
-    CreatedEvent, Event, ExercisedEvent, GetUpdatesResponse, Identifier, OffsetCheckpoint,
-    ParticipantAuthorizationAdded, ParticipantAuthorizationChanged,
-    ParticipantAuthorizationRevoked, ParticipantPermission, Record, RecordField, TopologyEvent,
-    TopologyTransaction, Transaction, Value as DamlValue, event, get_updates_response::Update,
-    topology_event, value::Sum,
+    AssignedEvent, CreatedEvent, Event, ExercisedEvent, GetUpdatesResponse, Identifier,
+    OffsetCheckpoint, ParticipantAuthorizationAdded, ParticipantAuthorizationChanged,
+    ParticipantAuthorizationRevoked, ParticipantPermission, Reassignment, ReassignmentEvent,
+    Record, RecordField, TopologyEvent, TopologyTransaction, Transaction, UnassignedEvent,
+    Value as DamlValue, event, get_updates_response::Update, reassignment_event, topology_event,
+    value::Sum,
 };
 use surrealdb::engine::any;
 use surrealdb::opt::auth::Root;
@@ -312,6 +313,8 @@ fn update(tx: Transaction) -> GetUpdatesResponse {
 }
 
 const ALICE: &str = "alice::1220";
+const SYNC_A: &str = "sync-a::1220";
+const SYNC_B: &str = "sync-b::1220";
 const P1: &str = "PAR::participant1::1220";
 
 fn topology(offset: i64, event: topology_event::Event) -> GetUpdatesResponse {
@@ -390,7 +393,12 @@ fn first_string(v: &Value) -> Option<String> {
 
 async fn write_fixture(store: &Store) {
     store
-        .write_acs_batch(&model::acs_created_to_batch(&acs_contract()), 5, None, true)
+        .write_acs_batch(
+            &model::acs_created_to_batch(&acs_contract(), SYNC_A, 0, None),
+            5,
+            None,
+            true,
+        )
         .await
         .unwrap();
     store
@@ -542,7 +550,7 @@ async fn package_rows_resolve_through_the_template_link() {
         entity_name: "Asset".into(),
     });
     created.package_name = "my-assets".into();
-    let mut batch = model::acs_created_to_batch(&created);
+    let mut batch = model::acs_created_to_batch(&created, SYNC_A, 0, None);
     assert!(batch.package_refs.contains("pkg-abc"));
     batch.packages.push(model::package_row(&PackageInfo {
         package_id: "pkg-abc".into(),
@@ -898,4 +906,340 @@ async fn offsets_are_indexed_for_readers() {
             "{table} has no {index}: {indexes:?}"
         );
     }
+}
+
+// ------------------------------------------------------------ reassignments
+
+fn reassignment(
+    offset: i64,
+    synchronizer: &str,
+    event: reassignment_event::Event,
+) -> GetUpdatesResponse {
+    GetUpdatesResponse {
+        update: Some(Update::Reassignment(Reassignment {
+            update_id: format!("reassign-{offset}"),
+            offset,
+            synchronizer_id: synchronizer.into(),
+            record_time: ts(1_704_067_300 + offset),
+            events: vec![ReassignmentEvent { event: Some(event) }],
+            ..Default::default()
+        })),
+    }
+}
+
+/// Alice unassigns `cid` from synchronizer A to B at `counter`.
+fn unassign(offset: i64, cid: &str, counter: u64) -> GetUpdatesResponse {
+    reassignment(
+        offset,
+        SYNC_A,
+        reassignment_event::Event::Unassigned(UnassignedEvent {
+            reassignment_id: format!("rid-{cid}-{counter}"),
+            contract_id: cid.into(),
+            template_id: template("Asset"),
+            source: SYNC_A.into(),
+            target: SYNC_B.into(),
+            submitter: ALICE.into(),
+            reassignment_counter: counter,
+            witness_parties: vec![ALICE.into()],
+            offset,
+            ..Default::default()
+        }),
+    )
+}
+
+/// Alice assigns `cid` to synchronizer B at `counter`, carrying its creation.
+fn assign(offset: i64, cid: &str, counter: u64) -> GetUpdatesResponse {
+    reassignment(
+        offset,
+        SYNC_B,
+        reassignment_event::Event::Assigned(AssignedEvent {
+            source: SYNC_A.into(),
+            target: SYNC_B.into(),
+            reassignment_id: format!("rid-{cid}-{counter}"),
+            submitter: ALICE.into(),
+            reassignment_counter: counter,
+            created_event: Some(CreatedEvent {
+                offset,
+                contract_id: cid.into(),
+                template_id: template("Asset"),
+                signatories: vec!["bob::1220".into()],
+                witness_parties: vec![ALICE.into()],
+                ..Default::default()
+            }),
+        }),
+    )
+}
+
+/// `cid-new-10`, created on synchronizer A by `transfer_tx(10)`.
+fn created_on_a() -> GetUpdatesResponse {
+    let mut tx = transfer_tx(10);
+    tx.synchronizer_id = SYNC_A.into();
+    update(tx)
+}
+
+/// An exercise on `cid` at `offset` (after the contract moved).
+fn exercise_on(offset: i64, cid: &str) -> GetUpdatesResponse {
+    update(Transaction {
+        offset,
+        update_id: format!("update-{offset}"),
+        synchronizer_id: SYNC_B.into(),
+        events: vec![Event {
+            event: Some(event::Event::Exercised(ExercisedEvent {
+                offset,
+                node_id: 0,
+                contract_id: cid.into(),
+                template_id: template("Asset"),
+                choice: "Touch".into(),
+                acting_parties: vec!["bob::1220".into()],
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    })
+}
+
+async fn write(store: &Store, u: &GetUpdatesResponse) {
+    store.write_batch(&model::update_to_batch(u)).await.unwrap();
+}
+
+/// `[synchronizer_id, reassignment_counter, reassigned_to]` of `created:<cid>`.
+async fn placement(store: &Store, cid: &str) -> Value {
+    query_value(
+        store,
+        &format!(
+            "SELECT VALUE [synchronizer_id, reassignment_counter, reassigned_to] \
+             FROM ONLY type::record('created', '{cid}');"
+        ),
+    )
+    .await
+}
+
+fn placed(sync: &str, counter: i64, to: Option<&str>) -> Value {
+    Value::Array(
+        vec![
+            Value::String(sync.into()),
+            Value::Number(Number::Int(counter)),
+            match to {
+                Some(t) => Value::String(t.into()),
+                None => Value::None,
+            },
+        ]
+        .into_iter()
+        .collect(),
+    )
+}
+
+#[tokio::test]
+async fn reassignment_moves_a_contract_in_either_arrival_order() {
+    let bin = require_surreal!();
+    const CID: &str = "cid-new-10";
+    for assign_first in [false, true] {
+        let server = TestServer::start(&bin).await;
+        let store = server.store().await;
+        write(&store, &created_on_a()).await;
+        assert_eq!(placement(&store, CID).await, placed(SYNC_A, 0, None));
+
+        // The two halves happen on different synchronizers, so this
+        // participant may see either first.
+        if assign_first {
+            write(&store, &assign(21, CID, 1)).await;
+            assert_eq!(placement(&store, CID).await, placed(SYNC_B, 1, None));
+            write(&store, &unassign(20, CID, 1)).await;
+        } else {
+            write(&store, &unassign(20, CID, 1)).await;
+            assert_eq!(
+                placement(&store, CID).await,
+                placed(SYNC_A, 1, Some(SYNC_B)),
+                "in transit after the unassignment"
+            );
+            write(&store, &assign(21, CID, 1)).await;
+        }
+        assert_eq!(
+            placement(&store, CID).await,
+            placed(SYNC_B, 1, None),
+            "assign_first={assign_first}"
+        );
+
+        // A replayed creation or half doesn't move it back.
+        write(&store, &created_on_a()).await;
+        write(&store, &unassign(20, CID, 1)).await;
+        assert_eq!(placement(&store, CID).await, placed(SYNC_B, 1, None));
+
+        // One node per half, edges to the same `created` record, and no
+        // `consumes`: a move is not an archive.
+        assert_eq!(count(&store, "reassignment").await, 2);
+        assert_eq!(count(&store, "unassigns").await, 1);
+        assert_eq!(count(&store, "assigns").await, 1);
+        assert_eq!(count(&store, "created").await, 1);
+        assert_eq!(count(&store, "consumes").await, 0);
+        assert_eq!(
+            query_value(
+                &store,
+                "SELECT VALUE [kind, source, target, counter, reassignment_id, offset] \
+                 FROM ONLY reassignment:[20, 0];"
+            )
+            .await,
+            Value::Array(
+                vec![
+                    Value::String("unassign".into()),
+                    Value::String(SYNC_A.into()),
+                    Value::String(SYNC_B.into()),
+                    Value::Number(Number::Int(1)),
+                    Value::String(format!("rid-{CID}-1")),
+                    Value::Number(Number::Int(20)),
+                ]
+                .into_iter()
+                .collect()
+            )
+        );
+        assert_eq!(
+            query_value(
+                &store,
+                "RETURN [
+                    (SELECT VALUE out FROM ONLY unassigns LIMIT 1),
+                    (SELECT VALUE out FROM ONLY assigns LIMIT 1),
+                    count(SELECT id FROM requested WHERE record::tb(out) = 'reassignment' AND in = party:⟨alice::1220⟩)
+                 ];"
+            )
+            .await,
+            Value::Array(
+                vec![
+                    Value::RecordId(model::created_id(CID)),
+                    Value::RecordId(model::created_id(CID)),
+                    Value::Number(Number::Int(2)),
+                ]
+                .into_iter()
+                .collect()
+            )
+        );
+
+        // Later exercises on the new synchronizer target the same node.
+        write(&store, &exercise_on(30, CID)).await;
+        assert_eq!(
+            query_value(&store, "SELECT VALUE out FROM ONLY target LIMIT 1;").await,
+            Value::RecordId(model::created_id(CID))
+        );
+    }
+}
+
+#[tokio::test]
+async fn assignment_of_an_unknown_contract_creates_it() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    const CID: &str = "cid-foreign";
+
+    // An unassignment of a contract we never held writes its node only.
+    write(&store, &unassign(20, CID, 1)).await;
+    assert_eq!(count(&store, "created").await, 0);
+    assert_eq!(count(&store, "unassigns").await, 0);
+    assert_eq!(count(&store, "reassignment").await, 1);
+
+    write(&store, &assign(21, CID, 1)).await;
+    assert_eq!(placement(&store, CID).await, placed(SYNC_B, 1, None));
+    assert_eq!(
+        query_value(
+            &store,
+            "SELECT VALUE [contract_id, template_name, signatories] FROM ONLY created:⟨cid-foreign⟩;"
+        )
+        .await,
+        Value::Array(
+            vec![
+                Value::String(CID.into()),
+                Value::String("Main.Asset".into()),
+                Value::Array(vec![Value::String("bob::1220".into())].into_iter().collect()),
+            ]
+            .into_iter()
+            .collect()
+        )
+    );
+    assert_eq!(count(&store, "assigns").await, 1);
+
+    // A second move: the stored record is kept, only its placement changes.
+    write(&store, &unassign(40, CID, 2)).await;
+    assert_eq!(
+        placement(&store, CID).await,
+        placed(SYNC_A, 2, Some(SYNC_B))
+    );
+    write(&store, &assign(41, CID, 2)).await;
+    assert_eq!(placement(&store, CID).await, placed(SYNC_B, 2, None));
+    assert_eq!(count(&store, "created").await, 1);
+    assert_eq!(
+        query_value(
+            &store,
+            "SELECT VALUE offset FROM ONLY created:⟨cid-foreign⟩;"
+        )
+        .await,
+        Value::Number(Number::Int(21))
+    );
+}
+
+#[tokio::test]
+async fn acs_incomplete_unassignment_is_in_transit_until_assigned() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+    let store = server.store().await;
+    let mut contract = acs_contract();
+    contract.contract_id = "cid-transit".into();
+    store
+        .write_acs_batch(
+            &model::acs_created_to_batch(&contract, SYNC_A, 1, Some(SYNC_B)),
+            15,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        placement(&store, "cid-transit").await,
+        placed(SYNC_A, 1, Some(SYNC_B))
+    );
+    write(&store, &assign(21, "cid-transit", 1)).await;
+    assert_eq!(
+        placement(&store, "cid-transit").await,
+        placed(SYNC_B, 1, None)
+    );
+    // The ACS record stays; the assignment didn't replace it.
+    assert_eq!(
+        query_value(
+            &store,
+            "SELECT VALUE from_acs FROM ONLY created:⟨cid-transit⟩;"
+        )
+        .await,
+        Value::Bool(true)
+    );
+}
+
+#[tokio::test]
+async fn requested_accepts_reassignments_on_an_existing_ledger() {
+    let bin = require_surreal!();
+    let server = TestServer::start(&bin).await;
+
+    // A ledger synced before reassignments: `requested` only allowed transactions.
+    let root = any::connect(server.url()).await.unwrap();
+    root.signin(Root {
+        username: "root".into(),
+        password: "root".into(),
+    })
+    .await
+    .unwrap();
+    root.use_ns(NS).use_db(DB).await.unwrap();
+    let mut r = root
+        .query(
+            "DEFINE TABLE requested TYPE RELATION IN party OUT transaction SCHEMALESS;
+             CREATE party:p; CREATE transaction:1;
+             RELATE party:p->requested->transaction:1;",
+        )
+        .await
+        .unwrap();
+    assert!(r.take_errors().is_empty());
+
+    let store = server.store().await;
+    assert_eq!(
+        count(&store, "requested").await,
+        1,
+        "existing edges are kept"
+    );
+    write(&store, &unassign(20, "cid-x", 1)).await;
+    assert_eq!(count(&store, "requested").await, 2);
 }

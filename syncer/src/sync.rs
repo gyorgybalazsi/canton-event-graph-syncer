@@ -123,7 +123,12 @@ async fn load_acs(
                 _ = &mut rotation_timer => { break; }
                 item = acs_stream.next() => match item {
                     Some(Ok((contract, cont_tok))) => {
-                        batch.extend(model::acs_created_to_batch(&contract.created_event));
+                        batch.extend(model::acs_created_to_batch(
+                            &contract.created_event,
+                            &contract.synchronizer_id,
+                            contract.reassignment_counter,
+                            contract.reassigned_to.as_deref(),
+                        ));
                         contract_count += 1;
                         if cont_tok.is_some() { continuation = cont_tok; }
                         if batch.created.len() >= BATCH_SIZE {
