@@ -19,7 +19,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `requested` now allows `transaction | reassignment` (its definition is
   overwritten on startup; existing edges are kept).
 
+## [0.2.1] - 2026-12-02
+
+A patch release: `daml-type-rep`'s numeric decoding, which
+[daml-rust-codegen](https://github.com/gyorgybalazsi/daml-rust-codegen)
+uses for every Daml `Numeric`, and TLS through rustls instead of OpenSSL.
+
+### Fixed
+- `daml-type-rep`: `DamlDecimal` and `DamlNumeric` decode Ledger API numerics
+  without going through `f64`, which lost precision. `rust_decimal` holds about
+  28 significant digits and a Daml `Numeric` up to 38: a value with more
+  significant digits now decodes as `None` instead of being rounded silently,
+  and one too large no longer panics. `DamlDecimal` (which daml-rust-codegen
+  uses for every `Numeric n`) no longer rounds decoded values to 10 decimal
+  places, and `DamlNumeric` takes its scale from the value it receives instead
+  of always rounding to 10.
+
+### Added
+- `DamlDecimal::from_decimal`, `FromStr for DamlDecimal` and
+  `parse_decimal_exact`, for building values without `f64` and without silent
+  rounding.
+
 ### Changed
+- TLS uses rustls with the aws-lc-rs provider for reqwest (Keycloak token
+  calls) and tonic (Ledger API channels), so the workspace no longer depends
+  on native-tls or OpenSSL. `client::tls::install_crypto_provider` installs
+  aws-lc-rs as rustls's default, and `client::tls::ledger_endpoint` builds a
+  channel with native-roots TLS for `https://` URLs.
 - CI installs the Rust toolchain from `rust-toolchain.toml` instead of a
   separately pinned action, and Dependabot now opens a PR when a new Rust
   stable ships.
@@ -192,6 +218,7 @@ was made for it, and the first tagged 0.1.0 is the release above.
 - Removed the placeholder `wallet` crate (an empty `Hello, world!` stub with no
   dependents) from the workspace
 
-[Unreleased]: https://github.com/gyorgybalazsi/canton-event-graph-syncer/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/gyorgybalazsi/canton-event-graph-syncer/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/gyorgybalazsi/canton-event-graph-syncer/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/gyorgybalazsi/canton-event-graph-syncer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/gyorgybalazsi/canton-event-graph-syncer/releases/tag/v0.1.0
