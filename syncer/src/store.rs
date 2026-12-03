@@ -15,8 +15,9 @@ use tracing::{debug, info, warn};
 
 pub use crate::config::DbConfig;
 use crate::model::{
-    ACTION, CONSEQUENCE, CONSUMES, CREATED, EXERCISED, Edge, Hosting, PACKAGE, PARTICIPANT, PARTY,
-    REQUESTED, Row, TARGET, TOPOLOGY_EVENT, TRANSACTION, WriteBatch,
+    ACTION, ASSIGNS, CONSEQUENCE, CONSUMES, CREATED, EXERCISED, Edge, Hosting, PACKAGE,
+    PARTICIPANT, PARTY, Placement, REASSIGNMENT, REQUESTED, Row, TARGET, TOPOLOGY_EVENT,
+    TRANSACTION, UNASSIGNS, WriteBatch,
 };
 
 /// Opens a client connection and signs in as a database user.
@@ -53,8 +54,14 @@ fn is_not_allowed(e: &anyhow::Error) -> bool {
 /// is still being built fail with transaction conflicts, so
 /// [`Store::ensure_schema`] waits until they are ready (see
 /// [`BACKGROUND_INDEXES`]).
+///
+/// `requested` is defined with `OVERWRITE` rather than `IF NOT EXISTS`: its
+/// `OUT` grew from `transaction` to `transaction | reassignment`, and a
+/// database synced before that still has the old definition. Overwriting the
+/// definition keeps the table's edges.
 pub const SCHEMA: &str = "
 DEFINE TABLE IF NOT EXISTS transaction TYPE NORMAL SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS reassignment TYPE NORMAL SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS created TYPE NORMAL SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS exercised TYPE NORMAL SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS party TYPE NORMAL SCHEMALESS;
@@ -64,12 +71,17 @@ DEFINE TABLE IF NOT EXISTS action TYPE RELATION IN transaction OUT created | exe
 DEFINE TABLE IF NOT EXISTS consequence TYPE RELATION IN exercised OUT created | exercised SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS target TYPE RELATION IN exercised OUT created SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS consumes TYPE RELATION IN exercised OUT created SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS requested TYPE RELATION IN party OUT transaction SCHEMALESS;
+DEFINE TABLE OVERWRITE requested TYPE RELATION IN party OUT transaction | reassignment SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS unassigns TYPE RELATION IN reassignment OUT created SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS assigns TYPE RELATION IN reassignment OUT created SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS action_in_out ON action FIELDS in, out UNIQUE;
 DEFINE INDEX IF NOT EXISTS consequence_in_out ON consequence FIELDS in, out UNIQUE;
 DEFINE INDEX IF NOT EXISTS target_in_out ON target FIELDS in, out UNIQUE;
 DEFINE INDEX IF NOT EXISTS consumes_in_out ON consumes FIELDS in, out UNIQUE;
 DEFINE INDEX IF NOT EXISTS requested_in_out ON requested FIELDS in, out UNIQUE;
+DEFINE INDEX IF NOT EXISTS unassigns_in_out ON unassigns FIELDS in, out UNIQUE;
+DEFINE INDEX IF NOT EXISTS assigns_in_out ON assigns FIELDS in, out UNIQUE;
+DEFINE INDEX IF NOT EXISTS reassignment_offset ON reassignment FIELDS offset;
 DEFINE INDEX IF NOT EXISTS created_offset_node ON created FIELDS offset, node_id;
 DEFINE INDEX IF NOT EXISTS created_template_name ON created FIELDS template_name;
 DEFINE INDEX IF NOT EXISTS created_package_name ON created FIELDS template.package_name;
@@ -435,8 +447,9 @@ impl Store {
             .query(
                 "BEGIN;
                  DELETE action; DELETE consequence; DELETE target; DELETE consumes; DELETE requested;
+                 DELETE unassigns; DELETE assigns;
                  DELETE hosted_on; DELETE topology_event; DELETE participant;
-                 DELETE transaction; DELETE created; DELETE exercised; DELETE party; DELETE package; DELETE sync_state;
+                 DELETE transaction; DELETE reassignment; DELETE created; DELETE exercised; DELETE party; DELETE package; DELETE sync_state;
                  COMMIT;",
             )
             .await?;
@@ -499,6 +512,43 @@ fn hosting_value(hosting: &[Hosting]) -> Value {
     )
 }
 
+fn placements_value(placements: &[Placement]) -> Value {
+    Value::Array(
+        placements
+            .iter()
+            .map(|p| {
+                let mut o = Object::new();
+                o.insert("contract", Value::RecordId(p.contract.clone()));
+                o.insert("synchronizer_id", p.synchronizer_id.clone());
+                o.insert("counter", p.reassignment_counter);
+                if let Some(t) = &p.reassigned_to {
+                    o.insert("reassigned_to", t.clone());
+                }
+                Value::Object(o)
+            })
+            .collect::<Array>(),
+    )
+}
+
+/// Applies [`Placement`]s in order. An unassignment applies when its counter
+/// is ahead of the stored one; an assignment (or a creation, or an active ACS
+/// entry) also applies at the same counter while the contract is in transit
+/// to its synchronizer, which is the usual order. A contract with no counter
+/// yet (just written, or synced before reassignments were tracked) takes any
+/// placement. A contract that isn't stored is skipped.
+const PLACEMENTS_QUERY: &str = "FOR $p IN $placements {
+  IF record::exists($p.contract) {
+    LET $cur = (SELECT reassignment_counter, reassigned_to FROM ONLY $p.contract);
+    LET $stored = $cur.reassignment_counter ?? -1;
+    IF $p.reassigned_to IS NOT NONE {
+      IF $stored < $p.counter { UPDATE $p.contract SET synchronizer_id = $p.synchronizer_id, reassignment_counter = $p.counter, reassigned_to = $p.reassigned_to RETURN NONE; };
+    } ELSE IF $stored < $p.counter OR ($stored = $p.counter AND $cur.reassigned_to = $p.synchronizer_id) {
+      UPDATE $p.contract SET synchronizer_id = $p.synchronizer_id, reassignment_counter = $p.counter, reassigned_to = NONE RETURN NONE;
+    };
+  };
+};
+";
+
 fn edges_value(edges: &[Edge]) -> Value {
     Value::Array(
         edges
@@ -524,9 +574,10 @@ pub fn batch_query(
     let mut vars: Vec<(String, Value)> = Vec::new();
 
     // Records first, so the edges below can find both ends.
-    let rows: [(&str, &[Row]); 7] = [
+    let rows: [(&str, &[Row]); 8] = [
         (PACKAGE, &batch.packages),
         (TRANSACTION, &batch.transactions),
+        (REASSIGNMENT, &batch.reassignments),
         (PARTY, &batch.parties),
         (PARTICIPANT, &batch.participants),
         (CREATED, &batch.created),
@@ -544,16 +595,36 @@ pub fn batch_query(
         vars.push((var, rows_value(rows)));
     }
 
+    // Assigned contracts we don't hold yet; a held one keeps its record.
+    if !batch.assigned_created.is_empty() {
+        query.push_str(
+            "FOR $r IN $assigned_created { IF !record::exists($r.id) { CREATE $r.id CONTENT $r.data RETURN NONE; }; };\n",
+        );
+        vars.push((
+            "assigned_created".into(),
+            rows_value(&batch.assigned_created),
+        ));
+    }
+
+    // Where each contract sits, before the edges so that `target` and the
+    // reassignment edges find contracts that only an assignment brought in.
+    if !batch.placements.is_empty() {
+        query.push_str(PLACEMENTS_QUERY);
+        vars.push(("placements".into(), placements_value(&batch.placements)));
+    }
+
     // Edges. A repeated update hits the same edge id and is ignored.
-    // `target`/`consumes` point at contracts that may be outside the synced
+    // `target`/`consumes`/`unassigns`/`assigns` point at contracts that may be outside the synced
     // data (e.g. filtered out), so those edges are only written when the
     // contract exists.
-    let edges: [(&str, &[Edge], bool); 5] = [
+    let edges: [(&str, &[Edge], bool); 7] = [
         (ACTION, &batch.action, false),
         (CONSEQUENCE, &batch.consequence, false),
         (TARGET, &batch.target, true),
         (CONSUMES, &batch.consumes, true),
         (REQUESTED, &batch.requested, false),
+        (UNASSIGNS, &batch.unassigns, true),
+        (ASSIGNS, &batch.assigns, true),
     ];
     for (table, edges, only_existing) in edges {
         if edges.is_empty() {
